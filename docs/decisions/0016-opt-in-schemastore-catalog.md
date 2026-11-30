@@ -1,6 +1,7 @@
 # 16. An opt-in SchemaStore catalog over HTTPS
 
-Status: accepted (2026-11-10)
+Status: accepted (2026-11-10), superseded in part by
+[0021](0021-unusable-catalog-schema-is-a-note.md) (2026-11-30)
 
 Supersedes in part [0006](0006-offline-json-schema-in-every-build.md): the catalog it left for
 later is now an option. Default runs stay offline.

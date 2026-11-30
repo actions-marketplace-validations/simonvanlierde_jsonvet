@@ -65,6 +65,10 @@ const ENGLISH: &[(&str, &str)] = &[
         "catalog.skipped",
         "not tried after an earlier download failed: {error}",
     ),
+    (
+        "catalog.unusable",
+        "{file}: checked without a schema, because the catalog schema {url} cannot be used: {error}",
+    ),
     ("catalog.cache-write", "cannot cache {url}: {error}"),
     (
         "catalog.fetch",
@@ -447,7 +451,8 @@ const ENGLISH: &[(&str, &str)] = &[
         "A value the file's JSON Schema rejects, such as a missing required key or a string \
          where the schema wants a number. The schema comes from --schema, the config file's \
          schemas or a local $schema in the file, then falls back to SchemaStore when \
-         --schema-catalog is on. Always an error: --error, --warn, --ignore and settings \
+         --schema-catalog is on. A SchemaStore schema that cannot be used skips this check \
+         for that file, with a note. Always an error: --error, --warn, --ignore and settings \
          files do not take this rule.",
     ),
     (

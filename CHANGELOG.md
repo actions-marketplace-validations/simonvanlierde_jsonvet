@@ -27,6 +27,9 @@ breaking public contract.
 
 ### Fixed
 
+- Language server formatting and fix-all edits no longer start or end between the CR and LF
+  of a line ending. Editors moved such a position to the line end, so an edit could delete
+  the line break, which turned the next line into part of a comment, or do nothing.
 - Two uses of the Action in one job no longer share a download folder, so the second installs
   its own wheel, not the first one's.
 - With `sarif` set, a bad `args` input or `jsonvet.toml` (exit 2) now points at those, not at

@@ -164,6 +164,35 @@ pub fn check_config_text(path: &Path, text: &str) -> Result<(), String> {
     settings::load_str(path, text, false, None).map(drop)
 }
 
+/// Checks `instance`, named `name`, against the schema text `schema` as `--schema` does, with
+/// no file system: the diagnostics as (offset, is the summary). A schema the limits refuse is
+/// `Err`. Public only for the fuzz target `schema`; not part of the crate's API.
+#[doc(hidden)]
+pub fn check_schema_text(
+    schema: &str,
+    name: &str,
+    instance: &str,
+) -> Result<Vec<(usize, bool)>, String> {
+    let settings = settings::Settings::default();
+    let schemas = schema::select::Schemas::default();
+    let path = Path::new("fuzz-schema.json");
+    let loaded = schemas.get(path, true, |admit| {
+        schema::Schema::load_text(path, schema, &settings, true, admit)
+    })?;
+    schemas.over()?;
+    let config = settings.config_for(name, instance);
+    let (_, found) = loaded.check(instance, &config);
+    Ok(found.into_iter().map(|d| (d.offset, d.summary)).collect())
+}
+
+/// Whether the schema pre-scan skips a document that names a local schema in its `$schema`.
+/// Public only for the fuzz target `prescan`; not part of the crate's API.
+#[doc(hidden)]
+#[must_use]
+pub fn prescan_misses(name: &str, text: &str) -> bool {
+    schema::select::prescan_misses(name, text, &settings::Settings::default())
+}
+
 /// The command, with its inputs passed in: 0 when no file has an error, 1 when one does.
 /// On a terminal, text output ends with a count of the problems. A usage error comes back as
 /// `Err`, which `run` turns into exit status 2; under `--format json` it is printed as a JSON
@@ -1563,6 +1592,20 @@ mod tests {
             message.starts_with("/nonexistent/jsonvet.toml:1:"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn schema_text_reports_where_an_instance_fails() {
+        let schema = r#"{"properties": {"a": {"type": "string"}}}"#;
+        assert_eq!(
+            super::check_schema_text(schema, "x.json", r#"{"a": "b"}"#),
+            Ok(vec![])
+        );
+        assert_eq!(
+            super::check_schema_text(schema, "x.json", r#"{"a": 1}"#),
+            Ok(vec![(6, false)])
+        );
+        assert!(super::check_schema_text("[", "x.json", "{}").is_err());
     }
 
     #[test]

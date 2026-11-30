@@ -271,7 +271,9 @@ finishes, download the assets from the draft. Check the archive checksums and ve
 provenance and SBOM attestations against the release tag
 ([verification commands](SECURITY.md#verifying-a-release)).
 
-Then approve the `pypi` and `crates-io` environments.
+Then approve the `pypi`, `crates-io`, `vscode-marketplace` and `open-vsx` environments. The last
+two publish the extension.
+
 If a publish job fails, use "Re-run failed jobs", never "Re-run all jobs". A full re-run builds the
 wheels again, so PyPI and the GitHub release could hold different builds.
 
@@ -289,7 +291,8 @@ wheels on it. Look at its `wheels / wheels (...)` checks before you tag. They ca
 checks, because the workflow only runs for some paths.
 
 A pre-release has a `-` in its tag (`v3.1.0-rc.1`). cargo-release bumps only the crates and the bindings lockfile for one.
-Edit the other places by hand. Use the PEP 440 form (`4.1.0rc1`) in `setup.py`.
+Edit the other places by hand. Use the PEP 440 form (`4.1.0rc1`) in `setup.py`. The extension
+is not published for a pre-release.
 
 Once the release is published, run `just major`. It creates or updates the alias that
 `uses: simonvanlierde/jsonvet@v4` follows. After 4.0.0, it creates `v4` at that release.

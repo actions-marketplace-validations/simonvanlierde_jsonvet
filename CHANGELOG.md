@@ -24,6 +24,9 @@ breaking public contract.
 - `--warn syntax`, `--ignore syntax` and `syntax = "off"` in a settings file now exit 2 like the
   other always-an-error rules, instead of being accepted and ignored. Remove such a setting: it
   never had an effect.
+- `--format gitlab` refuses standard input without `--stdin-filename` with exit 2, as it refuses
+  other paths outside the checkout, instead of reporting a file called `-`. Pass
+  `--stdin-filename` with the file's path in the checkout.
 
 ### Fixed
 
@@ -41,6 +44,10 @@ breaking public contract.
   the jsonvet version.
 - A glob in the `files` input skips files git ignores, such as `node_modules`, as jsonvet does for
   a folder. A file named in full is still checked.
+- `--format sarif` names a file outside the working directory by its absolute `file://` URI
+  instead of a `../` path under `%SRCROOT%`.
+- `--fix` and `jsonvet fmt` keep the file's owner and group when run as root over another user's
+  file.
 - A JSON5 `$schema` key with an escaped letter that stands for itself, such as `"$schem\a"`,
   picks its schema, as `"$schema"` does.
 

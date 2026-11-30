@@ -428,9 +428,9 @@ All inputs are optional:
 | `version` | the jsonvet version to install: `X.Y.Z` (also with a suffix such as `rc1` or `.post1`), `X.*`, `X.Y.*` or `latest` |
 | `verify`  | `true` (the default) checks the wheel's attestation before installing it; `false` skips that |
 
-In `files`, `**` matches folders at any depth on every runner, and a glob matches files only. The
-Action skips symlinks, and by default submodules. With the default `files`, run `actions/checkout`
-first. With no JSON files, the step passes with a warning. Windows limits a command line to 32,767
+In `files`, `**` matches folders at any depth on every runner, and a glob matches files only. A
+glob skips files git ignores, such as `node_modules`; name one in full to check it. The Action
+skips symlinks, and by default submodules. With the default `files`, run `actions/checkout` first. With no JSON files, the step passes with a warning. Windows limits a command line to 32,767
 characters, so with thousands of JSON files on a Windows runner, narrow `files`.
 
 Do not pass `--fix` in `args`. The fixes stay on the runner and are not committed. The step can
@@ -442,9 +442,10 @@ format. The log uses text by default.
 By default the Action installs the release that matches its own tag. `@v4` gets the newest 4.x on
 PyPI, and `@v4.0.0` gets 4.0.0. Pinned to a commit or a branch, it installs the release named in
 that commit's `Cargo.toml`, not the code in it. Before it installs the wheel, it checks that the
-wheel came from jsonvet's `release.yml` ([how](../SECURITY.md#verifying-a-release)). On a runner
-without `gh`, or for a release before 3.1.0, it installs the wheel unchecked, with a notice. Set
-`verify: false` on GitHub Enterprise Server.
+wheel came from jsonvet's `release.yml`, run for a release tag
+([how](../SECURITY.md#verifying-a-release)). On a runner without `gh`, or for a `version` that
+only releases before 3.1.0 match (`3.0.0`, `3.0.*`), it installs the wheel unchecked, with a
+notice. Set `verify: false` on GitHub Enterprise Server.
 
 ## Trunk Code Quality
 

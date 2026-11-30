@@ -25,8 +25,19 @@ breaking public contract.
   `version` that no release from 3.1.0 on matches, such as `3.0.0` or `3.0.*`, skips the check.
 - The Action accepts only an attestation made by `release.yml` for a `v*` tag, not for a branch.
 
+### Changed
+
+- `--warn syntax`, `--ignore syntax` and `syntax = "off"` in a settings file now exit 2 like the
+  other always-an-error rules, instead of being accepted and ignored. Remove such a setting: it
+  never had an effect.
+
 ### Fixed
 
+- The notes in `--format json` and SARIF no longer start with the stderr label `note:`.
+- An unusable SchemaStore schema with several unresolvable `$ref`s names the same one on every run.
+- `--fix --unsafe-fixes` no longer drops a duplicate key whose removal moves a suppression comment
+  onto another line, which a second run then changed again.
+- The help for the exit status names a failed write of the output, and `fmt -` on a syntax error.
 - Language server formatting and fix-all edits no longer start or end between the CR and LF
   of a line ending. Editors moved such a position to the line end, so an edit could delete
   the line break, which turned the next line into part of a comment, or do nothing.

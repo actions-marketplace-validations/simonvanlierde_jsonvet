@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 
@@ -70,7 +73,7 @@ test("replays settings changed during startup or a restart without overlapping r
   }
 
   await withExtension({ workspace, LanguageClient }, async (extension) => {
-    const context = { subscriptions: [], workspaceState: { get: () => undefined } };
+    const context = { extensionPath: "/missing", subscriptions: [], workspaceState: { get: () => undefined } };
     const activated = extension.activate(context);
     assert.deepEqual(limits, [0]);
 
@@ -136,7 +139,7 @@ test("a missing program gets the install message, which opens jsonvet.path; othe
     }
   }
   await withExtension({ workspace, window, commands, LanguageClient }, async (extension) => {
-    const context = { subscriptions: [], workspaceState: { get: () => undefined } };
+    const context = { extensionPath: "/missing", subscriptions: [], workspaceState: { get: () => undefined } };
     await extension.activate(context);
     await setImmediate();
     assert.equal(messages.length, 1);
@@ -149,4 +152,71 @@ test("a missing program gets the install message, which opens jsonvet.path; othe
     await assert.rejects(extension.activate(context), failure);
     assert.equal(messages.length, 1);
   });
+});
+
+test("runs the jsonvet bundled with the extension when jsonvet.path is empty", async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const extensionPath = await mkdtemp(join(tmpdir(), "jsonvet-extension-"));
+  const bundled = join(extensionPath, "bin", process.platform === "win32" ? "jsonvet.exe" : "jsonvet");
+  await mkdir(join(extensionPath, "bin"));
+  await writeFile(bundled, "");
+  const commands = [];
+  const failure = new Error("stop after the command is chosen");
+  const workspace = {
+    getConfiguration: () => ({ get: (_key, fallback) => fallback }),
+    onDidChangeConfiguration: () => ({ dispose() {} }),
+  };
+  class LanguageClient {
+    constructor(_id, _name, server) {
+      commands.push(server.command);
+    }
+    start() {
+      return Promise.reject(failure);
+    }
+  }
+  try {
+    await withExtension({ workspace, LanguageClient }, async (extension) => {
+      const context = { extensionPath, subscriptions: [], workspaceState: { get: () => undefined } };
+      await assert.rejects(extension.activate(context), failure);
+    });
+  } finally {
+    await rm(extensionPath, { recursive: true });
+  }
+  assert.deepEqual(commands, [bundled]);
+});
+
+test("runs jsonvet.path when set, else the bundled jsonvet, else jsonvet from PATH", async () => {
+  const extensionPath = mkdtempSync(join(tmpdir(), "jsonvet-ext-"));
+  const bundled = join(extensionPath, "bin", process.platform === "win32" ? "jsonvet.exe" : "jsonvet");
+  mkdirSync(join(extensionPath, "bin"));
+  writeFileSync(bundled, "");
+  let setting = "";
+  const commands = [];
+  const workspace = {
+    getConfiguration: () => ({ get: (key, fallback) => (key === "path" ? setting : fallback) }),
+    onDidChangeConfiguration: () => ({ dispose: () => undefined }),
+    workspaceFolders: undefined,
+  };
+  class LanguageClient {
+    constructor(_id, _name, server) {
+      commands.push(server.command);
+    }
+    async start() {}
+  }
+  try {
+    await withExtension({ workspace, LanguageClient }, async (extension) => {
+      const activate = (path) =>
+        extension.activate({ extensionPath: path, subscriptions: [], workspaceState: { get: () => true } });
+      await activate(extensionPath);
+      setting = "/opt/jsonvet";
+      await activate(extensionPath);
+      setting = "";
+      await activate("/missing");
+    });
+  } finally {
+    rmSync(extensionPath, { recursive: true });
+  }
+  assert.deepEqual(commands, [bundled, "/opt/jsonvet", "jsonvet"]);
 });

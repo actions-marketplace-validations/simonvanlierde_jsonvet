@@ -55,18 +55,19 @@ are intended, besides the line ends and paths above:
 ## Speed
 
 <!-- speed:start -->
-Median of 40 runs of jsonvet from `uv run scripts/bench.py`, on 4 cores of a Xeon 6975P-C under
-Linux (2026-11-27), of 10 for 1.4.1 and of 3 for 1.0.1. Every tool gives the same verdict in every
-case:
+Median of 40 runs of jsonvet from `uv run scripts/bench.py`, on 4 cores of an EPYC 7763 under Linux
+(2026-11-30), of 10 for 1.4.1 and of 3 for 1.0.1. Every tool gives the same verdict in every case:
 
-| Case                       | check-json5 1.0.1 | check-json5 1.4.1 | jsonvet 4.0 | Speed-up over 1.4.1 | over 1.0.1 |
+| Case                       | check-json5 1.0.1 | check-json5 1.4.1 | jsonvet 4.1 | Speed-up over 1.4.1 | over 1.0.1 |
 | -------------------------- | ----------------: | ----------------: | ----------: | ------------------: | ---------: |
-| 1,100 config files         |          2,289 ms |             34 ms |      4.1 ms |                  8x |       554x |
-| 2.7 MB JSON                |         12,705 ms |             44 ms |      6.9 ms |                  6x |     1,843x |
-| 2.7 MB JSON, duplicate key |         12,812 ms |            401 ms |     10.1 ms |                 40x |     1,266x |
-| 120 KB JSONC               |            638 ms |             23 ms |      1.3 ms |                 18x |       508x |
-| 1.8 MB JSON5               |         14,794 ms |         14,915 ms |      7.1 ms |              2,098x |     2,081x |
+| 1,100 config files         |          3,540 ms |             54 ms |      6.8 ms |                  8x |       519x |
+| 2.7 MB JSON                |         19,009 ms |             59 ms |     10.6 ms |                  6x |     1,785x |
+| 2.7 MB JSON, duplicate key |         18,917 ms |            595 ms |     14.3 ms |                 42x |     1,326x |
+| 120 KB JSONC               |            948 ms |             31 ms |      2.0 ms |                 16x |       484x |
+| 1.8 MB JSON5               |         22,525 ms |         22,397 ms |     10.4 ms |              2,149x |     2,161x |
 <!-- speed:end -->
+
+The figures come from one `bench.yml` run on whatever runner it got, so they compare tools within a release, not across releases.
 
 1.4 sent strict JSON and JSONC to Python's C parser, so those were already fast, and everything
 else through pure Python. 1.0.1, the original hook that pre-commit configs pin from GitHub, sent
@@ -264,8 +265,7 @@ and Windows, and on the oldest supported Rust (1.88). What each layer is for:
 
 A pushed `vX.Y.Z` tag starts `release.yml`, not a published GitHub release, so the release can be
 immutable. The workflow publishes to PyPI, crates.io, the VS Code Marketplace and Open VSX by
-trusted publishing. Open VSX takes the first release only with the token in the `open-vsx`
-environment. Then it publishes the GitHub release it drafted, with the binary archives, the SBOM
+trusted publishing, with no stored token on any of the four. Then it publishes the GitHub release it drafted, with the binary archives, the SBOM
 and `SHA256SUMS`. The archives hold the binaries from the wheels, so PyPI and the GitHub release
 ship the same bytes. Every file gets
 a build provenance attestation, the binaries an attestation of the SBOM, and the release carries

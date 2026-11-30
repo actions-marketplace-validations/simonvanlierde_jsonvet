@@ -4,6 +4,7 @@ import {
   afterAnswer,
   languageIdOf,
   missingProgramMessage,
+  serverCommand,
   shouldAskAboutBuiltIn,
   withoutBuiltIn,
 } from "./diagnostics.ts";
@@ -65,11 +66,17 @@ test("a program that is not found gets the install hint, any other failure none"
   );
   assert.equal(
     message,
-    'jsonvet was not found (tried "jsonvet"). Install it with `uv tool install jsonvet`, or set jsonvet.path to the program.',
+    'jsonvet was not found (tried "jsonvet"). Install it with `uv tool install jsonvet`, or set jsonvet.path to the program, then reload the window.',
   );
   assert.equal(
     missingProgramMessage(new Error("spawn /x/jsonvet ENOENT"), "/x/jsonvet"),
-    'jsonvet was not found (tried "/x/jsonvet"). Install it with `uv tool install jsonvet`, or set jsonvet.path to the program.',
+    'jsonvet was not found (tried "/x/jsonvet"). Install it with `uv tool install jsonvet`, or set jsonvet.path to the program, then reload the window.',
   );
   assert.equal(missingProgramMessage(new Error("Server process exited with code 2"), "jsonvet"), undefined);
+});
+
+test("the jsonvet.path setting wins, then the bundled jsonvet, then jsonvet from PATH", () => {
+  assert.equal(serverCommand("/opt/jsonvet", "/ext/bin/jsonvet"), "/opt/jsonvet");
+  assert.equal(serverCommand("", "/ext/bin/jsonvet"), "/ext/bin/jsonvet");
+  assert.equal(serverCommand(undefined, undefined), "jsonvet");
 });

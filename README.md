@@ -24,8 +24,8 @@ events.jsonl:12:1: error[syntax] blank line; JSON Lines needs a value on every l
 ```
 
 <!-- speed:start -->
-On a 1.8 MB JSON5 file, jsonvet 4.0 took 7.1 ms and check-json5 1.4.1 took 14.9 s.
-On 1,100 config files, they took 4.1 ms and 34 ms.
+On a 1.8 MB JSON5 file, jsonvet 4.1 took 10.4 ms and check-json5 1.4.1 took 22.4 s.
+On 1,100 config files, they took 6.8 ms and 54 ms.
 <!-- speed:end -->
 See the [benchmark method and other results](https://github.com/simonvanlierde/jsonvet/blob/main/docs/design.md#speed).
 If you use the old hook, see [how to switch](#coming-from-check-json5).
@@ -50,7 +50,7 @@ Save this as `.pre-commit-config.yaml` for [pre-commit](https://pre-commit.com) 
 ```yaml
 repos:
   - repo: https://github.com/simonvanlierde/jsonvet
-    rev: v4.0.0
+    rev: v4.1.0
     hooks:
       - id: jsonvet
 ```

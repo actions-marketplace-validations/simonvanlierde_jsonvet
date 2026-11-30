@@ -9,6 +9,8 @@ breaking public contract.
 
 ## [Unreleased]
 
+## [4.1.0] - 2026-11-30
+
 ### Added
 
 - `--format jsonl` writes JSON Lines: a record for each problem, in the same shape as a
@@ -17,9 +19,12 @@ breaking public contract.
   is stopped keeps what it reported, and an error that ends the run is a summary record too
   ([JSON Lines](docs/usage.md#json-lines), #290).
 - `--require-schema-files` reports a `$schema` that names a local file that does not exist as a
-  schema error at the `$schema` value, so a typo fails the run. By default it is still a note.
+  schema error at the `$schema` value, so a typo fails the run. By default it is still a note
+  ([JSON Schema limits](docs/usage.md#json-schema-limits)).
 - The VS Code extension is published to the VS Code Marketplace and Open VSX with each release,
-  as `simonvanlierde.jsonvet`, and has an icon. When `jsonvet` is not found, the language client
+  as `simonvanlierde.jsonvet`, and has an icon. On Windows, macOS and Linux (x64 and arm64, Alpine
+  included) it comes with its own jsonvet, so it works without installing anything; the
+  `jsonvet.path` setting still wins. When `jsonvet` is not found, the language client
   still reports that it couldn't create a connection, and the extension then says that jsonvet was
   not found, how to install it, and offers to open the `jsonvet.path` setting.
 
@@ -28,24 +33,31 @@ breaking public contract.
 - With `--schema-catalog`, a matched schema that cannot be used no longer stops the run with exit 2:
   that file gets a note and is checked without a schema, and other files carry on. A catalog that
   cannot be loaded still exits 2, and so does a catalog schema that takes the run past 1,000
-  patterns. A cached schema less than a week old that cannot be used is no longer downloaded
-  again on every run, and the note says why it cannot be used instead of giving a download error.
+  patterns. A cached schema less than a week old that loaded before but fails this run's limits is
+  not downloaded again, and the note says why its cached copy cannot be used instead of giving a
+  download error. A schema that never loads, such as one with an external `$ref`, is not cached,
+  so it is still downloaded on every run.
 - A file whose `\u` escapes spell no letter of `$schema`, such as text with every accent
-  escaped, is no longer read twice to look for one: 22% faster on 48 MB of such text.
-- `--warn syntax`, `--ignore syntax` and `syntax = "off"` in a settings file now exit 2 like the
-  other always-an-error rules, instead of being accepted and ignored. Remove such a setting: it
-  never had an effect.
+  escaped, is no longer read twice to look for one: 22% faster than 4.0 on 48 MB of such text.
+- Cached SchemaStore schemas have new file names that stay the same across Rust versions, so
+  `--schema-catalog` downloads each one once more after the upgrade, and the first run after it
+  needs the network. The old cache files are left behind; delete them to free the space.
+- `--error syntax`, `--warn syntax`, `--ignore syntax`, and `syntax = "error"`, `"warn"` or
+  `"off"` in a settings file now exit 2 like the other always-an-error rules, instead of being
+  accepted and ignored. Remove such a setting: it never had an effect.
 - `--format gitlab` refuses standard input without `--stdin-filename` with exit 2, as it refuses
   other paths outside the checkout, instead of reporting a file called `-`. Pass
   `--stdin-filename` with the file's path in the checkout.
 
 ### Fixed
 
-- The notes in `--format json` and SARIF no longer start with the stderr label `note:`.
+- The notes in `--format json` and SARIF no longer start with the stderr label `note:` or
+  `warning:`.
 - An unusable SchemaStore schema with several unresolvable `$ref`s names the same one on every run.
 - `--fix --unsafe-fixes` no longer drops a duplicate key whose removal moves a suppression comment
   onto another line, which a second run then changed again.
-- The help for the exit status names a failed write of the output, and `fmt -` on a syntax error.
+- The help for the exit status names a failed write of the output, and says that `fmt -` on a
+  syntax error writes nothing to standard output, while `--fix -` copies the input there.
 - Language server formatting and fix-all edits no longer start or end between the CR and LF
   of a line ending. Editors moved such a position to the line end, so an edit could delete
   the line break, which turned the next line into part of a comment, or do nothing.
@@ -58,9 +70,16 @@ breaking public contract.
 - `--format sarif` names a file outside the working directory by its absolute `file://` URI
   instead of a `../` path under `%SRCROOT%`.
 - `--fix` and `jsonvet fmt` keep the file's owner and group when run as root over another user's
-  file.
+  file, and its group when run by another member of that group.
 - A JSON5 `$schema` key with an escaped letter that stands for itself, such as `"$schem\a"`,
   picks its schema, as `"$schema"` does.
+- A `$schema` path that starts with a quote and then reads like a URL, such as `'https:x.json`, is
+  used as a path. Before, the file was checked without its schema and without a note.
+- The playground keeps your text and its dialect when you try a sample, refuses a dropped file
+  that is not valid UTF-8, waits for a pause before checking large text again, and names the first
+  problem on narrow screens.
+- Docs search for install, SARIF and GitLab lands on their instructions, and the hook quick start
+  and the code-scanning example run as shown.
 
 ### Security
 
@@ -962,7 +981,8 @@ hook's output, or imports `pre_commit_hooks.check_json5`, needs a change (see Ch
 
 - Renamed from `pre-commit-check-json5` to `check-json5`.
 
-[Unreleased]: https://github.com/simonvanlierde/jsonvet/compare/v4.0.0...HEAD
+[Unreleased]: https://github.com/simonvanlierde/jsonvet/compare/v4.1.0...HEAD
+[4.1.0]: https://github.com/simonvanlierde/jsonvet/compare/v4.0.0...v4.1.0
 [4.0.0]: https://github.com/simonvanlierde/jsonvet/compare/v3.5.1...v4.0.0
 [3.5.1]: https://github.com/simonvanlierde/jsonvet/compare/v3.5.0...v3.5.1
 [3.5.0]: https://github.com/simonvanlierde/jsonvet/compare/v3.4.0...v3.5.0

@@ -172,7 +172,7 @@ licence and has no RustSec advisory or unmaintained notice. Renovate bumps the p
   `GUNGRAUN_ALLOW_ASLR=yes`. `gungraun-runner` must be the gungraun version in `Cargo.lock`.
   Counts do not measure allocations or wall time. Time scanner changes with `hyperfine -N`
   (decision 0004).
-- **Profiling.** `just profile-files` writes the bench files and 13 large cases to
+- **Profiling.** `just profile-files` writes the bench files and 14 large cases to
   `target/profile-files`. There is one case per scanner path (pretty and minified objects, rows,
   strings, numbers, deep nesting, JSONC, JSON5, JSON Lines), plus canada, citm_catalog and twitter
   from serde-rs/json-benchmark.

@@ -42,8 +42,8 @@ where CI fails.
   `cfg(windows)` warns only on its own OS.
 - `scripts/test-action.sh`, the Action script's tests, which `test` runs on Linux and on macOS
   under bash 3.2. Run `bash scripts/test-action.sh` yourself when you change `scripts/action.sh`.
-- `msrv`, `python`, `scaling`, `bench` and `differential`: `just msrv`, `just python`,
-  `just scaling`, `just counts` and `just differential`.
+- `msrv`, `python`, `scaling` and `bench`: `just msrv`, `just python`, `just scaling` with
+  `just differential`, and `just counts`.
 - `vscode`, the extension in `editors/vscode`: `cd editors/vscode && pnpm install --frozen-lockfile
   && pnpm run check && pnpm test && pnpm run build`.
   The job also runs the docs pages' tests (`pnpm --dir scripts/docs-site test`), which build the
@@ -51,11 +51,17 @@ where CI fails.
 - `hook`, `action` and `packaging`, which build the wheels and run the hook and the Action as
   users do.
 
+A pull request that changes only docs, the editors, the playground, the conformance matrix or the
+project's prose runs `lint` and `vscode` alone; the `changes` job in `ci.yml` says which files
+count as code. The `ci-ok` job passes when every other job passed or was skipped.
+
 Other workflows:
 
-- On every pull request: `semver.yml` (`cargo semver-checks`), `fuzz.yml` (30 seconds a target)
-  and `coverage.yml` (Codecov).
+- On every pull request: `semver.yml` (`cargo semver-checks`).
 - On a pull request that touches certain paths:
+  - `fuzz.yml` when the library, the CLI or the fuzz targets change: one job builds every target
+    once and runs each for 30 seconds.
+  - `coverage.yml` (Codecov) when the crates, their tests or the Cargo files change.
   - `codspeed.yml` runs the benchmarks when the crates, Cargo files or SchemaStore fixtures change.
   - `wheels-check.yml` builds the release wheels without an upload when `Cargo.lock`, a
     `Cargo.toml`, `.cargo/config.toml`, the maturin config or the wheel matrix in `wheels.yml`
@@ -152,7 +158,7 @@ licence and has no RustSec advisory or unmaintained notice. Renovate bumps the p
   it weekly in 64 shards, 15 at a time; its `shards` input reruns only the ones you list. It fails
   when a mutant survives that `.cargo/mutants.toml` does not list. List one there only when it
   changes no behaviour, and say why. On a pull request, `mutants-diff.yml` runs it on the changed
-  lines only, in eight shards; locally, `git diff origin/main... > pr.diff && cargo mutants
+  lines only, in one shard per 25 mutants, at most eight; locally, `git diff origin/main... > pr.diff && cargo mutants
   --in-diff pr.diff --profile mutants` does the same.
 - **Differential.** `just differential` compares jsonvet with check-json5 1.4.1 on generated
   files. CI runs 5,000 cases with a new seed each run.

@@ -12,7 +12,6 @@
 use std::fmt::Write;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 mod common;
 
@@ -45,7 +44,7 @@ fn schemastore() {
             for file in files {
                 // Forward slashes on every OS, so the snapshot is the same on Windows.
                 let file = format!("{name}/{part}/{file}");
-                let run = common::clean_env(&mut Command::new(env!("CARGO_BIN_EXE_jsonvet")))
+                let run = common::jsonvet_command()
                     .args([
                         "--no-config",
                         "--schema",

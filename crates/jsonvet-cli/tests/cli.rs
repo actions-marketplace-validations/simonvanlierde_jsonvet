@@ -8,29 +8,10 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod common;
 
-/// A fresh directory for one test, inside the target directory so it is never in a repo the
-/// config search could reach.
-fn workdir(files: &[(&str, &str)]) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "cli-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    for (name, text) in files {
-        let path = dir.join(name);
-        fs::create_dir_all(path.parent().expect("a parent")).expect("create dirs");
-        fs::write(path, text).expect("write file");
-    }
-    fs::create_dir_all(dir.join(".git")).expect("mark the repository root");
-    dir
-}
+use common::{clean_command as command, workdir};
 
 /// Fail if a run that started at `start` took 10 s or more. This only guards against a hang,
 /// with room for a debug build on a slow runner; tests/scaling.rs checks how fast runs are.
@@ -100,15 +81,6 @@ fn runtime_notes_follow_report_destination_and_format() {
             );
         }
     }
-}
-
-/// A command for `bin` without the caller's color variables, `GITHUB_ACTIONS` and
-/// locale, which change how its output looks and what language it is in. A test that wants one
-/// sets it again.
-fn command(bin: &str) -> Command {
-    let mut command = Command::new(bin);
-    common::clean_env(&mut command);
-    command
 }
 
 /// Run jsonvet in `dir`; return its exit code and standard output.
@@ -374,7 +346,7 @@ fn only_regular_files_are_read() {
     let dir = workdir(&[("real.json", "[1,")]);
     symlink("/dev/zero", dir.join("zero.json")).expect("symlink");
     symlink("real.json", dir.join("link.json")).expect("symlink");
-    let fifo = Command::new("mkfifo")
+    let fifo = std::process::Command::new("mkfifo")
         .arg(dir.join("fifo.json"))
         .status()
         .expect("run mkfifo");

@@ -1,6 +1,8 @@
 //! The parser: one pass over the bytes, a stack of open containers instead of recursion, and
 //! each dialect rule applied where the syntax it governs appears.
 
+mod continuation;
+
 use std::borrow::Cow;
 use std::hash::{BuildHasher, RandomState};
 
@@ -153,7 +155,7 @@ fn walk_scan<'a, 's, const SCAN: bool>(
     config: &Config,
     sink: Option<&'s mut dyn FnMut(Event<'a>)>,
     scan: Option<&'s mut Scan>,
-    recover_escape: bool,
+    recover_document: bool,
 ) -> Walked {
     let dialect = config.dialect();
     let text = &text[..lines.end];
@@ -175,31 +177,17 @@ fn walk_scan<'a, 's, const SCAN: bool>(
     if lines.start == 0 {
         parser.byte_order_mark(config.severity(Rule::ByteOrderMark));
     }
-    let outcome = if parser.json_lines {
+    let mut resume = None;
+    let failure = if parser.json_lines {
         parser.json_lines(config.severity(Rule::MissingFinalNewline))
     } else {
-        parser.document()
-    };
+        parser.document((recover_document && config.max_syntax_errors > 1).then_some(&mut resume))
+    }
+    .err();
     let mut checked = usize::MAX;
-    if let Err(mut fail) = outcome {
+    if let Some(fail) = failure {
         checked = fail.offset;
-        parser.unclosed(&mut fail);
-        let next = if recover_escape && config.max_syntax_errors > 1 {
-            parser.recover_escape(&fail, config)
-        } else {
-            None
-        };
-        let end = parser.syntax_end(&fail);
-        parser.problems.push(Problem {
-            offset: fail.offset,
-            end,
-            severity: Severity::Error,
-            detail: Detail::Syntax(SyntaxError {
-                kind: fail.kind,
-                started: fail.start.related(),
-            }),
-        });
-        parser.problems.extend(next);
+        parser.problems.push(parser.syntax_problem(fail));
     }
     let applied = if parser.suppressions.is_empty() {
         Applied::default()
@@ -222,6 +210,19 @@ fn walk_scan<'a, 's, const SCAN: bool>(
         if let Some(first) = parser.endings.first {
             scan.target = Some(target_ending(first, dialect));
         }
+    }
+    if let Some(at) = resume
+        && let Some(first) = parser.problems.iter().find(|p| p.rule() == Rule::Syntax)
+    {
+        continuation::append(
+            text,
+            config,
+            at,
+            std::mem::take(&mut parser.stack),
+            parser.depth,
+            first.clone(),
+            &mut parser.problems,
+        );
     }
     Walked {
         problems: parser.problems,
@@ -297,24 +298,7 @@ pub(crate) type Key<'a> = Cow<'a, [u8]>;
 struct Fail {
     offset: usize,
     kind: SyntaxKind,
-    start: FailureStart,
-}
-
-enum FailureStart {
-    None,
-    Related(usize),
-    // The opening quote guides recovery, but an invalid escape never highlights it.
-    EscapedValue(usize),
-    EscapedKey(usize),
-}
-
-impl FailureStart {
-    fn related(&self) -> Option<usize> {
-        match *self {
-            Self::Related(start) => Some(start),
-            _ => None,
-        }
-    }
+    started: Option<usize>,
 }
 
 impl Fail {
@@ -322,7 +306,7 @@ impl Fail {
         Fail {
             offset,
             kind,
-            start: FailureStart::None,
+            started: None,
         }
     }
 
@@ -331,16 +315,8 @@ impl Fail {
         Fail {
             offset,
             kind,
-            start: FailureStart::Related(started),
+            started: Some(started),
         }
-    }
-
-    #[cold]
-    fn in_key(mut self) -> Self {
-        if let FailureStart::EscapedValue(quote) = self.start {
-            self.start = FailureStart::EscapedKey(quote);
-        }
-        self
     }
 }
 
@@ -385,7 +361,7 @@ struct Parser<'a, 's, const SCAN: bool> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Container {
+enum Container {
     Object,
     Array,
 }
@@ -519,6 +495,40 @@ enum State {
     AfterValue,
     /// The document's value is complete.
     Done,
+}
+
+#[derive(Clone, Copy)]
+struct Resume {
+    state: State,
+    value_end: usize,
+    token_start: Option<usize>,
+}
+
+// Expand the grammar inside both loops so the first pass does not decode a step result on
+// every token. Only the failure branches record the position needed by continuation.
+macro_rules! grammar_step {
+    ($parser:ident, $state:ident, $end:ident, $read:ident, $done:expr) => {
+        match $state {
+            State::ArrayFirst | State::ArrayNext if $parser.peek() == Some(b']') => {
+                $read!($parser.close(']', $state == State::ArrayNext))
+            }
+            State::Value | State::ArrayFirst | State::ArrayNext => $read!($parser.value()),
+            State::ObjectFirst | State::ObjectNext if $parser.peek() == Some(b'}') => {
+                $read!($parser.close('}', $state == State::ObjectNext))
+            }
+            State::ObjectFirst | State::ObjectNext => {
+                $read!($parser.key());
+                State::Colon
+            }
+            State::Colon if $parser.peek() == Some(b':') => {
+                $parser.pos += 1;
+                State::Value
+            }
+            State::Colon => $read!(Err($parser.unexpected("`:`"))),
+            State::AfterValue => $read!($parser.after_value($end)),
+            State::Done => $done,
+        }
+    };
 }
 
 /// Decode exactly one object key, using the same escape rules as the checker.
@@ -665,36 +675,28 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
         let Some(frame) = self.top() else {
             return;
         };
-        if matches!(fail.start, FailureStart::None) && structural.contains(&expected) {
+        if fail.started.is_none() && structural.contains(&expected) {
             let open = match frame.container {
                 Container::Object => '{',
                 Container::Array => '[',
             };
             fail.kind = SyntaxKind::Unclosed { open, expected };
-            fail.start = FailureStart::Related(frame.opened);
+            fail.started = Some(frame.opened);
         }
     }
 
     #[cold]
-    fn recover_escape(&self, fail: &Fail, config: &Config) -> Option<Problem> {
-        let SyntaxKind::InvalidEscape { found } = fail.kind else {
-            return None;
-        };
-        let (quote, key) = match fail.start {
-            FailureStart::EscapedKey(quote) => (quote, true),
-            FailureStart::EscapedValue(quote) => (quote, false),
-            _ => return None,
-        };
-        crate::recover::escape(
-            self.text,
-            config,
-            self.stack[..self.depth]
-                .iter()
-                .map(|f| (f.container, f.opened)),
-            quote,
-            fail.offset + 1 + found.len_utf8(),
-            key,
-        )
+    fn syntax_problem(&self, mut fail: Fail) -> Problem {
+        self.unclosed(&mut fail);
+        Problem {
+            offset: fail.offset,
+            end: self.syntax_end(&fail),
+            severity: Severity::Error,
+            detail: Detail::Syntax(SyntaxError {
+                kind: fail.kind,
+                started: fail.started,
+            }),
+        }
     }
 
     /// `hint` says whether the larger dialect really reads the syntax at `at`, so that the
@@ -897,49 +899,76 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
 
     /// One document. A document only ends with every container closed, so in JSON Lines each
     /// line starts with an empty stack.
-    fn document(&mut self) -> Result<(), Fail> {
+    fn document(&mut self, resume: Option<&mut Option<Resume>>) -> Result<(), Fail> {
         let mut state = State::Value;
         loop {
-            // Where the last value ended, before any white space or comment after it.
             let value_end = self.pos;
-            self.trivia()?;
-            state = match state {
-                State::ArrayFirst | State::ArrayNext if self.peek() == Some(b']') => {
-                    self.close(']', state == State::ArrayNext)?
+            if let Err(fail) = self.trivia() {
+                if let Some(resume) = resume {
+                    *resume = Some(Resume {
+                        state,
+                        value_end,
+                        token_start: None,
+                    });
                 }
-                State::Value | State::ArrayFirst | State::ArrayNext => self.value()?,
-                State::ObjectFirst | State::ObjectNext if self.peek() == Some(b'}') => {
-                    self.close('}', state == State::ObjectNext)?
-                }
-                State::ObjectFirst | State::ObjectNext => {
-                    self.key()?;
-                    State::Colon
-                }
-                State::Colon if self.peek() == Some(b':') => {
-                    self.pos += 1;
-                    State::Value
-                }
-                State::Colon => return Err(self.unexpected("`:`")),
-                State::AfterValue => self.after_value(value_end)?,
-                State::Done => {
-                    return match self.peek() {
-                        None => Ok(()),
-                        Some(_) if self.line_end().is_some() => Ok(()),
-                        Some(_) if self.json_lines => Err(self.unexpected("the end of the line")),
-                        Some(_) => Err(self.unexpected("the end of the file")),
-                    };
-                }
+                return Err(fail);
+            }
+            let token_start = self.pos;
+            macro_rules! read {
+                ($read:expr) => {
+                    match $read {
+                        Ok(value) => value,
+                        Err(fail) => {
+                            if let Some(resume) = resume {
+                                *resume = Some(Resume {
+                                    state,
+                                    value_end,
+                                    token_start: Some(token_start),
+                                });
+                            }
+                            return Err(fail);
+                        }
+                    }
+                };
+            }
+            state = grammar_step!(self, state, value_end, read, {
+                read!(self.document_end());
+                return Ok(());
+            });
+        }
+    }
+
+    fn document_step(&mut self, state: State, value_end: usize) -> Result<Option<State>, Fail> {
+        macro_rules! read {
+            ($read:expr) => {
+                $read?
             };
+        }
+        Ok(Some(grammar_step!(
+            self,
+            state,
+            value_end,
+            read,
+            return self.document_end().map(|()| None)
+        )))
+    }
+
+    fn document_end(&self) -> Result<(), Fail> {
+        match self.peek() {
+            None => Ok(()),
+            Some(_) if self.line_end().is_some() => Ok(()),
+            Some(_) if self.json_lines => Err(self.unexpected("the end of the line")),
+            Some(_) => Err(self.unexpected("the end of the file")),
         }
     }
 
     /// The innermost open container.
     fn top(&self) -> Option<&Frame<'a>> {
-        self.stack[..self.depth].last()
+        self.stack.get(self.depth.wrapping_sub(1))
     }
 
     fn top_mut(&mut self) -> Option<&mut Frame<'a>> {
-        self.stack[..self.depth].last_mut()
+        self.stack.get_mut(self.depth.wrapping_sub(1))
     }
 
     /// The state after a complete value.
@@ -952,6 +981,11 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
     }
 
     /// `,` or the closing bracket after a value that ended at `value_end`.
+    #[expect(
+        clippy::inline_always,
+        reason = "sharing the grammar otherwise leaves this call in the release parser loop"
+    )]
+    #[inline(always)]
     fn after_value(&mut self, value_end: usize) -> Result<State, Fail> {
         let object = self.top().is_some_and(|f| f.container == Container::Object);
         match self.peek() {
@@ -1052,6 +1086,11 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
         })
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "sharing the grammar otherwise leaves this call in the release parser loop"
+    )]
+    #[inline(always)]
     fn value(&mut self) -> Result<State, Fail> {
         let start = self.pos;
         let Some(b) = self.peek() else {
@@ -1105,7 +1144,7 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
                 Some(_) if self.line_end().is_some() => {
                     return Err(Fail::at(line_start, SyntaxKind::BlankLine));
                 }
-                Some(_) => self.document()?,
+                Some(_) => self.document(None)?,
             }
             if let Some(len) = self.line_end() {
                 if self.endings.severity.is_on() {
@@ -1121,13 +1160,17 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
 
     // --- keys and duplicates ---------------------------------------------------------------
 
+    #[expect(
+        clippy::inline_always,
+        reason = "sharing the grammar otherwise leaves this call in the release parser loop"
+    )]
+    #[inline(always)]
     fn key(&mut self) -> Result<(), Fail> {
         let start = self.pos;
         // Without the duplicate check, quoted keys are only scanned: nothing reads their value.
         let track_keys = self.duplicate_key.is_on();
         let key = self
-            .read_key(track_keys || self.events.is_some())
-            .map_err(Fail::in_key)?
+            .read_key(track_keys || self.events.is_some())?
             .unwrap_or(Key::Borrowed(&[]));
         // Only duplicate-key paths read a key after this, so without the check it moves into
         // its event uncopied.
@@ -1178,30 +1221,32 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
     }
 
     /// Report `key`, found at `start`, if the current object already has it; record it if not.
+    #[inline]
     fn check_duplicate(&mut self, start: usize, key: &Key<'a>) {
-        let Some(frame) = self.top_mut() else {
-            return;
-        };
-        match frame.keys.first_or_insert(key, start) {
-            None => {}
-            Some(first) => {
-                // Each open container's step to its child, then the duplicate key itself.
-                let stack = &self.stack[..self.depth];
-                let path = path::path_of(stack.len(), |i| match stack.get(i + 1) {
-                    None => PathStep::Key(key),
-                    Some(_) => match stack[i].container {
-                        Container::Object => PathStep::Key(&stack[i].current_key),
-                        Container::Array => PathStep::Index(stack[i].element_index),
-                    },
-                });
-                self.report(
-                    start,
-                    self.pos,
-                    self.duplicate_key,
-                    Detail::DuplicateKey { first, path },
-                );
-            }
+        if let Some(frame) = self.top_mut()
+            && let Some(first) = frame.keys.first_or_insert(key, start)
+        {
+            self.duplicate_problem(start, first, key);
         }
+    }
+
+    #[cold]
+    fn duplicate_problem(&mut self, start: usize, first: usize, key: &Key<'a>) {
+        // Each open container's step to its child, then the duplicate key itself.
+        let stack = &self.stack[..self.depth];
+        let path = path::path_of(stack.len(), |i| match stack.get(i + 1) {
+            None => PathStep::Key(key),
+            Some(_) => match stack[i].container {
+                Container::Object => PathStep::Key(&stack[i].current_key),
+                Container::Array => PathStep::Index(stack[i].element_index),
+            },
+        });
+        self.report(
+            start,
+            self.pos,
+            self.duplicate_key,
+            Detail::DuplicateKey { first, path },
+        );
     }
 
     fn identifier_start(&self, at: usize) -> bool {
@@ -1384,16 +1429,12 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
             return self.unicode_escape(at).map(Some);
         }
         if !self.json5 {
-            let mut fail = Fail::at(
+            return Err(Fail::at(
                 at,
                 SyntaxKind::InvalidEscape {
                     found: self.char_at(at + 1),
                 },
-            );
-            if self.dialect == Dialect::Json {
-                fail.start = FailureStart::EscapedValue(string_start);
-            }
-            return Err(fail);
+            ));
         }
         match b {
             b'v' => Ok(Some(0xB)),
@@ -1730,21 +1771,25 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
     /// dialect (see [`ends_trivia`]). It cut instructions by 21% on minified JSON.
     #[inline]
     fn trivia(&mut self) -> Result<(), Fail> {
-        if self.peek().is_none_or(ends_trivia) {
+        let Some(byte) = self.peek() else {
+            return Ok(());
+        };
+        if ends_trivia(byte) {
             return Ok(());
         }
         // The two common runs before a token are skipped here, as the call costs more than they
         // do: one space, as after `:`, and a line break plus an indent of spaces.
-        if self.peek() == Some(b' ')
-            && self.bytes[self.pos..]
-                .get(1)
+        if byte == b' '
+            && self
+                .bytes
+                .get(self.pos + 1)
                 .is_some_and(|&b| ends_trivia(b))
         {
             self.pos += 1;
             return Ok(());
         }
-        if self.peek() == Some(b'\n') && self.lf_fast {
-            let rest = &self.bytes[self.pos..][1..];
+        if byte == b'\n' && self.lf_fast {
+            let rest = &self.bytes[self.pos + 1..];
             if let Some(run) = rest.iter().position(|&b| b != b' ')
                 && ends_trivia(rest[run])
             {

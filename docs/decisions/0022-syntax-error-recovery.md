@@ -24,9 +24,22 @@ need to follow the [1.4 contract](0001-one-parser-and-the-1.4-contract.md).
 
 ## Decision
 
-Use the separate recovery pass. Neither the document loop nor the JSON Lines loop carries recovery
-state. Keep the existing report through the first syntax error, with the same diagnostic and span.
-A clean file never enters recovery. With recovery enabled, the verdict and exit code stay the same.
+Keep parsing and recovery separate. A clean file never enters recovery, and neither loop tries
+to repair the input during the first pass. Keep the same first syntax error and span, verdict
+and exit code.
+
+For documents, the first pass records the grammar state and original token position only when
+it stops on a syntax error and further diagnostics are enabled. The
+continuation takes the open containers and uses the same grammar step on the original input,
+with lint rules, event output and edit scanning off. There is no synthetic document to parse and
+no offset mapping. The recovery rules can skip a broken token, fill a missing grammar slot, or
+return to a matching open container. A repair alone does not make the next error independent.
+Wait for the grammar to consume a real token before reporting again. A separator after a
+virtual empty slot is not enough on its own.
+
+The continuation has a 64 KiB suffix limit and separately bounds the number of repairs and
+ancestor checks. If the remaining suffix does not fit, stop rather than feed the grammar a
+truncated token that can cause a false end-of-file diagnostic.
 
 Report at most 100 syntax errors per file, including the first, without a note at the cap. There
 is no user option. Tests can set the internal cap to 1 to get exactly the original report. Recovery

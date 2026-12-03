@@ -9,6 +9,12 @@ breaking public contract.
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Breaking, diagnostic counts.** jsonvet can now report up to 100 syntax errors per file instead
+  of one. Text and machine reports can contain more diagnostics, but the first syntax diagnostic,
+  verdict, and exit status stay the same ([syntax](docs/usage.md#syntax)).
+
 ### Added
 
 - `jsonvet --inspect FILE` shows whether jsonvet discovers or excludes a file, and which

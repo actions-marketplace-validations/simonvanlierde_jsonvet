@@ -218,6 +218,8 @@ fn walk_scan<'a, 's, const SCAN: bool>(
         problems: parser.problems,
         first: parser.endings.first,
         hidden: applied.hidden,
+        #[cfg(test)]
+        lookahead_from: parser.lookahead_from,
     }
 }
 
@@ -228,6 +230,8 @@ struct Walked {
     first: Option<Eol>,
     /// Each problem a suppression hid, with the start of its comment.
     hidden: Vec<(usize, Problem)>,
+    #[cfg(test)]
+    lookahead_from: usize,
 }
 
 /// Check `text` as [`check`] does, and give the line ending `jsonvet fmt` writes: the file's
@@ -252,6 +256,7 @@ pub(crate) fn check_ending(
         mut problems,
         first,
         hidden,
+        ..
     } = walk_scan::<false>(text, 0..text.len(), config, None, None);
     if !severity.is_on() {
         problems.retain(|p| p.rule() != Rule::MixedLineEndings);
@@ -316,6 +321,14 @@ struct Parser<'a, 's, const SCAN: bool> {
     duplicate_key: Severity,
     invalid_number: Severity,
     invalid_code_point: Severity,
+    /// Where a search may first run, or where the last search found a noncharacter. Strings
+    /// check every non-ASCII character until this is `usize::MAX`, when the rule is off or no
+    /// raw noncharacter is left.
+    lookahead_from: usize,
+    /// How many times strings stopped at a byte past ASCII, and where the scan began: together they
+    /// tell whether searching ahead for noncharacters pays (see [`dense_past_ascii`]).
+    non_ascii_stops: usize,
+    scan_start: usize,
     max_depth: usize,
     problems: Vec<Problem>,
     /// The open containers are `stack[..depth]`. Frames past `depth` are closed ones kept for
@@ -507,6 +520,15 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
             duplicate_key: config.severity(Rule::DuplicateKey),
             invalid_number: config.severity(Rule::InvalidNumber),
             invalid_code_point: config.severity(Rule::InvalidCodePoint),
+            lookahead_from: if config.severity(Rule::InvalidCodePoint).is_on() {
+                // Read at least 1/64 of this scan before searching ahead, so a syntax error near
+                // the start cannot force work on an unbounded suffix.
+                pos + (text.len() - pos).div_ceil(64)
+            } else {
+                usize::MAX
+            },
+            non_ascii_stops: 0,
+            scan_start: pos,
             max_depth: config.max_depth,
             problems: Vec::new(),
             stack: Vec::new(),
@@ -1194,8 +1216,8 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
         self.pos += 1;
         let mut decoded: Option<Vec<u8>> = None;
         let mut run_start = self.pos;
-        let ascii_only = self.invalid_code_point.is_on();
-        let stops = string_stops(quote, self.json5, ascii_only);
+        let mut ascii_only = self.lookahead_from != usize::MAX;
+        let mut stops = string_stops(quote, self.json5, ascii_only);
         loop {
             self.pos += plain_bytes(&self.bytes[self.pos..], stops, quote, ascii_only);
             let Some(b) = self.peek() else {
@@ -1243,6 +1265,21 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
                 // Past ASCII: string_stops stops there only with the invalid-code-point check on.
                 _ => {
                     debug_assert!(b >= 0x80 && self.invalid_code_point.is_on());
+                    // Past the last noncharacter found, in text dense past ASCII: find the next
+                    // one. Without one, the rest of this string and every string after it pass
+                    // bytes past ASCII as plain JSON does. Sparse text keeps stopping here, which
+                    // costs less than a search.
+                    self.non_ascii_stops += 1;
+                    if self.pos >= self.lookahead_from
+                        && dense_past_ascii(self.non_ascii_stops, self.pos - self.scan_start)
+                    {
+                        self.lookahead_from = find_noncharacter(&self.text[self.pos..])
+                            .map_or(usize::MAX, |at| self.pos + at);
+                        if self.lookahead_from == usize::MAX {
+                            ascii_only = false;
+                            stops = string_stops(quote, self.json5, false);
+                        }
+                    }
                     let c = self.char_at(self.pos);
                     if is_noncharacter(u32::from(c)) {
                         self.report(
@@ -1338,10 +1375,19 @@ impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
             _ => {
                 let c = self.char_at(at + 1);
                 self.pos = at + 1 + c.len_utf8();
+                let code_point = u32::from(c);
+                if is_noncharacter(code_point) {
+                    self.report(
+                        at,
+                        self.pos,
+                        self.invalid_code_point,
+                        Detail::InvalidCodePoint { code_point },
+                    );
+                }
                 Ok(if c == '\u{2028}' || c == '\u{2029}' {
                     None
                 } else {
-                    Some(u32::from(c))
+                    Some(code_point)
                 })
             }
         }
@@ -1826,6 +1872,63 @@ fn string_stops(quote: u8, json5: bool, ascii_only: bool) -> u8 {
     quote | BACKSLASH | LINE_BREAK | control | high
 }
 
+/// Whether `stops` bytes past ASCII in the first `scanned` bytes make a search ahead for
+/// noncharacters cheaper than stopping at each one. In the I-JSON timing of the bench files, text
+/// with a byte past ASCII every 3 to 20 bytes (CJK, tweets) was 10 to 57% faster with the search,
+/// and text with one every 4,000 or more (an accent per paragraph) was up to 7% slower.
+fn dense_past_ascii(stops: usize, scanned: usize) -> bool {
+    const MIN_STOPS: usize = 64;
+    const BYTES_PER_STOP: usize = 64;
+    stops >= MIN_STOPS && stops.saturating_mul(BYTES_PER_STOP) >= scanned
+}
+
+/// Where the first noncharacter in `text` starts. Each one is U+FDD0 to U+FDEF (`EF B7 90` to
+/// `EF B7 AF`) or ends in `BF BE` or `BF BF`, so 256-byte blocks past ASCII are first searched for
+/// those byte pairs with branchless folds that compile to vector compares; a block with a pair is
+/// then decoded, since other characters such as U+1FFE share the pairs.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::needless_bitwise_bool,
+    reason = "no branch per byte, so the fold compiles to vector compares"
+)]
+fn find_noncharacter(text: &str) -> Option<usize> {
+    const BLOCK: usize = 256;
+    let pair = |a: u8, b: u8| (a == 0xEF) & (b == 0xB7) | (a == 0xBF) & (b | 1 == 0xBF);
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    // The pairs that start in the block need one byte past it.
+    while let Some(window) = bytes.get(at..=at + BLOCK) {
+        let block = &window[..BLOCK];
+        // A pair that starts with an ASCII byte is none, so mostly ASCII text skips the pairs.
+        let found = block.iter().fold(0, |any, &b| any | b) >= 0x80
+            && block
+                .iter()
+                .zip(&window[1..])
+                .fold(false, |found, (&a, &b)| found | pair(a, b));
+        if found && let Some(at) = decode_noncharacter(text, at, at + BLOCK) {
+            return Some(at);
+        }
+        at += BLOCK;
+    }
+    decode_noncharacter(text, at, bytes.len())
+}
+
+/// Where the first noncharacter starts among the characters that start in `text[from..to]` and
+/// the one running into it.
+fn decode_noncharacter(text: &str, from: usize, to: usize) -> Option<usize> {
+    let start = (0..=from)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    text.get(start..)
+        .unwrap_or_default()
+        .char_indices()
+        .take_while(|&(i, _)| start + i < to)
+        .find(|&(_, c)| is_noncharacter(u32::from(c)))
+        .map(|(i, _)| start + i)
+}
+
 /// How many bytes at the start of `bytes` a string can pass without a decision: none of them is
 /// in `stops`. Byte by byte through the first 16, since most strings end sooner, then in blocks.
 fn plain_bytes(bytes: &[u8], stops: u8, quote: u8, ascii_only: bool) -> usize {
@@ -1934,7 +2037,8 @@ mod tests {
     use std::hash::RandomState;
 
     use super::{
-        Key, Keys, LINEAR_KEYS, digit_run, plain_bytes, plain_run, short_hash, spread, string_stops,
+        Key, Keys, LINEAR_KEYS, decode_noncharacter, dense_past_ascii, digit_run,
+        find_noncharacter, plain_bytes, plain_run, short_hash, spread, string_stops, walk_scan,
     };
 
     #[test]
@@ -1959,6 +2063,106 @@ mod tests {
             }
         }
         assert_eq!(digit_run(u64::from_le_bytes(*b"12345678")), 8);
+    }
+
+    #[test]
+    fn noncharacter_lookahead_returns_the_first_byte_offset() {
+        let ordinary = "a".repeat(520) + "é\u{1ffe}\u{fdf0}";
+        assert_eq!(find_noncharacter(&ordinary), None);
+        for at in [0, 1, 253, 254, 255, 256, 257, 511, 512] {
+            for c in [
+                '\u{fdd0}',
+                '\u{fffe}',
+                '\u{ffff}',
+                '\u{3ffff}',
+                '\u{10ffff}',
+            ] {
+                let text = format!("{}{c}{ordinary}\u{fdef}", "a".repeat(at));
+                assert_eq!(find_noncharacter(&text), Some(at), "{c:?} at {at}");
+            }
+        }
+        assert_eq!(
+            find_noncharacter(&format!("{ordinary}\u{fdef}")),
+            Some(ordinary.len())
+        );
+    }
+
+    #[test]
+    fn noncharacter_decoder_checks_crossing_characters_but_stops_at_the_end() {
+        let text = "é\u{fdd0}\u{ffff}";
+        assert_eq!(decode_noncharacter(text, 0, 2), None);
+        assert_eq!(decode_noncharacter(text, 3, 5), Some(2));
+        assert_eq!(decode_noncharacter(text, 5, text.len()), Some(5));
+    }
+
+    #[test]
+    fn string_lookahead_caches_an_absolute_offset_and_clears_it_after_the_last_match() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        // 64 two-byte characters: dense enough to search from the 64th, at byte 127.
+        let dense = "é".repeat(64);
+        let text = format!("\"{dense}\u{fdd0}\"");
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None);
+        assert_eq!(walked.lookahead_from, 129);
+        assert_eq!(walked.problems.len(), 1);
+
+        let text = format!("\"{dense}\u{fdd0}中\"");
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None);
+        assert_eq!(walked.lookahead_from, usize::MAX);
+        assert_eq!(walked.problems.len(), 1);
+    }
+
+    #[test]
+    fn dense_prefix_does_not_send_lookahead_past_an_early_syntax_error() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        let dense = "漢".repeat(64);
+        let suffix = "a".repeat(16_384);
+        let text = format!("[\"{dense}\",?,\"{suffix}\u{10ffff}\"]");
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None);
+
+        assert_eq!(walked.problems.len(), 1);
+        assert_eq!(walked.problems[0].rule(), crate::Rule::Syntax);
+        assert_eq!(walked.problems[0].offset(), dense.len() + 4);
+        assert_eq!(walked.lookahead_from, text.len().div_ceil(64));
+    }
+
+    #[test]
+    fn sparse_text_past_ascii_checks_each_character_without_searching() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        // One accent per 100 bytes: below one per 64, so no search, yet both noncharacters count.
+        let row = format!("\"{}é\"", "a".repeat(97));
+        let text = format!(
+            "[{},\"\u{fdd0}\",{row},\"\u{ffff}\"]",
+            vec![row.as_str(); 100].join(",")
+        );
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None);
+        assert_eq!(walked.lookahead_from, text.len().div_ceil(64));
+        assert_eq!(walked.problems.len(), 2);
+    }
+
+    #[test]
+    fn density_counts_only_the_bytes_this_scan_has_read() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        // A JSON Lines chunk starts mid-file: the 10,000 bytes before it do not dilute it.
+        let pad = " ".repeat(10_000);
+        let text = format!("{pad}\"{}\u{fdd0}\"", "é".repeat(64));
+        let walked = walk_scan::<false>(&text, 10_000..text.len(), &config, None, None);
+        assert_eq!(walked.lookahead_from, 10_129);
+
+        let row = format!("\"{}é\"", "a".repeat(97));
+        let text = format!("{pad}[{}]", vec![row.as_str(); 100].join(","));
+        let walked = walk_scan::<false>(&text, 10_000..text.len(), &config, None, None);
+        assert_eq!(
+            walked.lookahead_from,
+            10_000 + (text.len() - 10_000).div_ceil(64)
+        );
+    }
+
+    #[test]
+    fn a_search_pays_from_64_stops_at_one_per_64_bytes() {
+        assert!(dense_past_ascii(64, 64 * 64));
+        assert!(!dense_past_ascii(64, 64 * 64 + 1));
+        assert!(!dense_past_ascii(63, 2));
+        assert!(dense_past_ascii(usize::MAX, usize::MAX));
     }
 
     // A hash that lost its spread still finds every duplicate, only in quadratic time, which a

@@ -31,10 +31,11 @@ syntax-error wording is ours, marked **Breaking**.
 
 ## Confirmation
 
-The `differential` CI job on every pull request, and the weekly fuzz run against serde_json and
-json5.
+The differential test in the `scaling` CI job on every pull request that changes code, and the
+weekly fuzz run against serde_json and json5.
 
 ## Revisit if
 
 A maintained crate offers strict dialect modes with offsets and duplicate reports and passes our
-corpus, or 4.0 drops check-json5 compatibility.
+corpus, or jsonvet drops the 1.4 verdict contract. Version 4.0 retires the old entry points and
+keeps the differential check.

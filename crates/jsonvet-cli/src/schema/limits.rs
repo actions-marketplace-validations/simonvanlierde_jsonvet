@@ -2,10 +2,11 @@
 //! and how many regexes it holds.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use jsonschema::{Draft, ReferencingError, Registry};
-use referencing::{Resolver, ResourceRef};
+use referencing::{IntoRegistryResource, RegistryBuilder, Resolver, ResourceRef};
 use serde_json::Value;
 
 use super::{NOT_CHECKS, children};
@@ -58,21 +59,75 @@ const IN_PLACE: [&str; 7] = [
 ];
 
 /// The base URI jsonschema gives a schema without an `$id`.
-const DEFAULT_BASE: &str = "json-schema:///";
+pub(super) const DEFAULT_BASE: &str = "json-schema:///";
+
+pub(super) fn schema_resource(schema: &Value) -> ResourceRef<'_> {
+    ResourceRef::new(schema, Draft::default().detect(schema))
+}
+
+pub(super) fn offline_registry<'a>(
+    root: ResourceRef<'_>,
+    resource: impl IntoRegistryResource<'a>,
+) -> Result<RegistryBuilder<'a>, ReferencingError> {
+    Registry::new()
+        .draft(root.draft())
+        .add(root.id().unwrap_or(DEFAULT_BASE), resource)
+}
 
 /// The registry jsonschema builds for `schema`, with every resource and anchor in it by its
 /// absolute URI, and no way to fetch another.
 pub(super) fn registry(schema: &Value) -> Result<Registry<'_>, ReferencingError> {
-    let resource = ResourceRef::new(schema, Draft::default().detect(schema));
-    Registry::new()
-        .draft(resource.draft())
-        .add(resource.id().unwrap_or(DEFAULT_BASE), resource)?
-        .prepare()
+    let resource = schema_resource(schema);
+    let build = |recording: Option<Recording>| {
+        let options = offline_registry(resource, resource)?;
+        let options = match recording {
+            Some(recording) => options.retriever(recording),
+            None => options,
+        };
+        options.prepare()
+    };
+    let error = match build(None) {
+        Err(error @ ReferencingError::Unretrievable { .. }) => error,
+        other => return other,
+    };
+    // NOTE: works around jsonschema's unordered unretrievable-ref error; delete the second pass
+    // when it reports a stable one.
+    // jsonschema reports whichever missing reference its hash map yields first, which differs
+    // between runs. Build again with a retriever that records each one and goes on, and name the
+    // first in sorted order.
+    let seen = Arc::new(Mutex::new(BTreeSet::new()));
+    let _ = build(Some(Recording(Arc::clone(&seen))));
+    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
+    // One missing reference is named as jsonschema names it. Among several, a relative one is
+    // named by its resolved path, as `json-schema:///path` is only jsonschema's own base.
+    match seen.first() {
+        Some(first) if seen.len() > 1 => Err(ReferencingError::unretrievable(
+            first.strip_prefix("json-schema:///").unwrap_or(first),
+            "external references are not fetched".into(),
+        )),
+        _ => Err(error),
+    }
+}
+
+/// A retriever that notes each URI asked for and answers with the schema `true`.
+struct Recording(Arc<Mutex<BTreeSet<String>>>);
+
+impl referencing::Retrieve for Recording {
+    fn retrieve(
+        &self,
+        uri: &referencing::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uri.as_str().to_owned());
+        Ok(Value::Bool(true))
+    }
 }
 
 /// The base URI jsonschema resolves `schema`'s root against, without a fragment.
 pub(super) fn base(schema: &Value) -> Option<String> {
-    let resource = ResourceRef::new(schema, Draft::default().detect(schema));
+    let resource = schema_resource(schema);
     let uri = referencing::uri::from_str(resource.id().unwrap_or(DEFAULT_BASE)).ok()?;
     uri.as_str().split('#').next().map(str::to_owned)
 }
@@ -145,8 +200,8 @@ impl<'r> Reach<'r> {
     /// Whether every `$ref` points into one of [`NOT_CHECKS`] at the root, or where a `$ref`
     /// leads past [`MAX_SCHEMA_DEPTH`] levels or [`MAX_SCHEMA_SIZE`], or cannot be resolved.
     pub(super) fn measure(mut self, registry: &'r Registry<'r>) -> Result<bool, Over> {
-        let draft = Draft::default().detect(self.root);
-        let resource = ResourceRef::new(self.root, draft);
+        let resource = schema_resource(self.root);
+        let draft = resource.draft();
         let base = referencing::uri::from_str(resource.id().unwrap_or(DEFAULT_BASE))
             .map_err(|error| self.over_at(None, Problem::Unresolved(error.to_string())))?;
         let resolver = registry
@@ -443,6 +498,44 @@ mod tests {
     };
     use jsonschema::Draft;
     use serde_json::{Value, json};
+
+    /// The `uri` of the error `registry` gives for `schema`.
+    fn missing(schema: &Value) -> String {
+        match registry(schema) {
+            Err(jsonschema::ReferencingError::Unretrievable { uri, .. }) => uri,
+            other => panic!("expected an unretrievable reference, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn one_missing_ref_is_named_as_written() {
+        let schema = json!({"properties": {"a": {"$ref": "./sub/a.json"}}});
+        assert_eq!(missing(&schema), "./sub/a.json");
+    }
+
+    #[test]
+    fn the_first_of_several_missing_refs_in_sorted_order_is_named() {
+        let schema = json!({"properties": {
+            "z": {"$ref": "https://x.test/z.json"},
+            "m": {"$ref": "https://x.test/m.json"},
+            "a": {"$ref": "https://x.test/a.json"},
+        }});
+        for _ in 0..20 {
+            assert_eq!(missing(&schema), "https://x.test/a.json");
+        }
+    }
+
+    #[test]
+    fn the_first_of_several_relative_missing_refs_is_named_by_its_path() {
+        let schema = json!({"properties": {
+            "b": {"$ref": "./b.json"},
+            "a": {"$ref": "./a.json"},
+            "c": {"$ref": "./c.json"},
+        }});
+        for _ in 0..20 {
+            assert_eq!(missing(&schema), "a.json");
+        }
+    }
 
     #[test]
     fn a_schema_of_exactly_the_size_limit_fits() {

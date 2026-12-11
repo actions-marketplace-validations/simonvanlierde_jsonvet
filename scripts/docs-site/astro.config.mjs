@@ -15,12 +15,15 @@ import { docBoxes, docLinks } from "./markdown.mjs";
 const playground = resolve(import.meta.dirname, "../../playground");
 // The social card is the playground's: the same image, alt text and cache-busting hash.
 const card = readFileSync(resolve(playground, "og.png"));
-const alt = readFileSync(resolve(playground, "index.html"), "utf8").match(/og:image:alt" content="([^"]*)"/)[1];
+const alt = readFileSync(resolve(playground, "index.html"), "utf8")
+  .match(/og:image:alt" content="([^"]*)"/)[1]
+  .replaceAll("&quot;", '"')
+  .replaceAll("&#39;", "'")
+  .replaceAll("&lt;", "<")
+  .replaceAll("&gt;", ">")
+  .replaceAll("&amp;", "&"); // last, so an escaped entity is not decoded twice
 const cardUrl = `${SITE}og.png?v=${createHash("sha256").update(card).digest("hex").slice(0, 8)}`;
 const meta = (attrs) => ({ tag: "meta", attrs });
-
-// The old pages opened the search with "/", as GitHub does; Starlight's own key is Ctrl+K.
-const slash = `addEventListener("keydown",e=>{if(e.key!=="/"||e.ctrlKey||e.metaKey||e.altKey||e.target.closest("input,textarea,select,[contenteditable]"))return;e.preventDefault();document.querySelector("button[data-open-modal]")?.click()})`;
 
 export default defineConfig({
   site: "https://simonvanlierde.com",
@@ -30,7 +33,7 @@ export default defineConfig({
   build: { format: "file", inlineStylesheets: "never" },
   markdown: {
     // No highlighting: the docs' code is mostly command lines and output, and each token would
-    // carry an inline style.
+    // get an inline style.
     syntaxHighlight: false,
     processor: satteri({ mdastPlugins: [docLinks], hastPlugins: [docBoxes] }),
   },
@@ -61,9 +64,8 @@ export default defineConfig({
         meta({ property: "og:image:height", content: "630" }),
         meta({ property: "og:image:alt", content: alt }),
         meta({ name: "twitter:card", content: "summary_large_image" }),
-        { tag: "script", content: slash },
         // The search needs script; without it the button would do nothing.
-        { tag: "noscript", content: "<style>site-search,.theme{display:none}</style>" },
+        { tag: "noscript", content: "<style>.docs-search,.theme{display:none}</style>" },
       ],
     }),
     cspHash(),

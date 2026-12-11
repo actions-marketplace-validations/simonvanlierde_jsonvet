@@ -1,5 +1,8 @@
 # Accessibility
 
+Use jsonvet from a terminal or with a keyboard in the playground and docs. See which
+accessibility checks have run and how to report a problem.
+
 ## Command-line interface
 
 jsonvet is a command-line program. It should work with a screen reader, in a
@@ -8,10 +11,12 @@ terminal without colour, and in scripts and CI logs:
 - Colour is never the only signal. A coloured message also says in words what it
   means, such as `error:` or `warning:`.
 - It prints no colour when the [`NO_COLOR`](https://no-color.org) environment
-  variable is set or when you pass `--color never`.
+  variable is set, when `CLICOLOR=0` is set, when `TERM` is `dumb`, or when you pass
+  `--color never`.
 - When its output is not a terminal, such as a pipe, a file or a CI log, it prints
   plain lines, with no spinners, progress bars or cursor movement.
-- It writes errors to standard error, and an error about a file names the place as
+- Text output writes errors to standard error; [JSON output](usage.md#json) follows its report stream.
+  An error about a file names the place as
   `file:line:col`, so an editor or a screen reader can jump to it.
 
 ## Web playground
@@ -22,26 +27,25 @@ WebAssembly in the browser:
 - Works with keyboard navigation: dialect switches are a radio group navigable
   with arrow keys, and problem notes and code snippets are focusable.
 - Screen reader announcements use semantic roles (`role="radio"`, `role="tablist"`)
-  and an `aria-live` verdict region that says whether the text parses and how many problems a rule found. It is emptied when the verdict changes and filled again a second later, so a screen reader never reads the old verdict beside the new one.
+  and an `aria-live` verdict region that says whether the text parses and how many problems a rule found. The region is emptied when the verdict changes and filled again a second later. A screen reader never reads the old verdict beside the new one.
 - F8 and Shift+F8 jump to the next and previous problem.
 - Colour schemes follow the system's light or dark mode, and a button in the header
-  switches between them. Both use high-contrast ink, and problem counts and severity indicators accompany colour markings, and each dialect's count is written out ("1 error", "stops at 2:3"), not shown as bare numbers.
+  switches between them. Both use high-contrast ink. Each dialect spells out its count and the
+  first problem's position ("1 error", "first syntax at 2:3").
 
 ### Tested with
 
-axe-core (WCAG 2.2 AA and best practice) at 400 px and 1440 px wide, in light and dark mode, on the first view, after pasting text, on each dialect and with the Fix and Format menus open, and by hand with the keyboard alone
-(2026-11-16).
+The 2026-11-26 pass ran axe-core in Chrome at 400 px and 1440 px wide, in light and dark mode. It
+covered the playground, the reference, the open search dialog and the matrix, including open file
+details. It found no reported WCAG A or AA violations. The keyboard paths of the playground, search
+and matrix also passed in Firefox and WebKit. The docs build tests check landmarks, labels and
+unique ids on every page.
 
-The docs pages: axe-core at 400 px and 1440 px wide, in light and dark mode, with no
-violations (2026-11-11). Their build tests check landmarks, labels and unique ids on every page.
-The docs search is Pagefind's dialog: `/` opens it, arrows and Enter pick a result and Esc closes it. Without
-script the button is hidden and the pages work as before. The axe runs below had the dialog closed;
-the open dialog has not been checked with axe or a screen reader.
-The matrix page: axe-core at 400 px and 1440 px wide, in light and dark mode, with a file's and a
-parser's details open, with no violations (2026-11-15). After the changes for 3.5.1, axe-core (WCAG
-2.0 to 2.2 A and AA, and best practice) again found no violation on the playground, a docs page,
-the docs contents, the matrix page with a file's and a parser's details open, and the 404 page, at
-400 px and 1440 px wide in light and dark mode (2026-11-15).
+### Docs search
+
+Press `/` to open docs search. Tab to a result and press Enter. For an exact rule ID, Enter
+from the search field opens that rule's reference section. Escape closes the dialog and returns
+focus. Without script the search button is hidden and the docs stay readable.
 
 ### Known gaps
 

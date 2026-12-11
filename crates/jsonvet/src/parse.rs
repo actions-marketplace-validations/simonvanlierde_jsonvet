@@ -1,6 +1,8 @@
 //! The parser: one pass over the bytes, a stack of open containers instead of recursion, and
 //! each dialect rule applied where the syntax it governs appears.
 
+mod continuation;
+
 use std::borrow::Cow;
 use std::hash::{BuildHasher, RandomState};
 
@@ -47,7 +49,8 @@ pub(crate) fn check<'a>(
 ) -> (Vec<Problem>, Vec<Event<'a>>) {
     let mut list = Vec::new();
     let mut push = |event| list.push(event);
-    let problems = walk(text, 0..text.len(), config, events.then_some(&mut push));
+    let mut problems = walk(text, 0..text.len(), config, events.then_some(&mut push));
+    crate::recover::json_lines(text, config, &mut problems);
     (problems, list)
 }
 
@@ -61,15 +64,16 @@ pub(crate) fn walk<'a>(
     config: &Config,
     sink: Option<&mut dyn FnMut(Event<'a>)>,
 ) -> Vec<Problem> {
-    walk_scan::<false>(text, lines, config, sink, None).problems
+    walk_scan::<false>(text, lines, config, sink, None, true).problems
 }
 
 /// What `--fix` needs besides the problems. With it, a trailing comma is noted here and read
 /// past instead of ending the check, so one pass finds every one.
 #[derive(Default)]
 pub(crate) struct Scan {
-    /// The offset of each trailing comma a dialect forbids.
-    pub(crate) commas: Vec<usize>,
+    /// The offset of each trailing comma a dialect forbids, with the offset of the closing bracket
+    /// `check` reports it at.
+    pub(crate) commas: Vec<(usize, usize)>,
     /// Each object member that is followed by a `,`, in the order their commas appear, when
     /// `keep_members` is set.
     pub(crate) members: Vec<Member>,
@@ -79,7 +83,7 @@ pub(crate) struct Scan {
     /// The offset of the last `,` read.
     last_comma: usize,
     /// Where the current member's key starts, for each open object: kept here so the check
-    /// path carries none of it.
+    /// path holds none of it.
     starts: Vec<usize>,
     /// Each line ending that is not the file's target one, as its offset and length. Filled only
     /// once the file is known to mix endings.
@@ -134,13 +138,14 @@ pub(crate) struct Member {
     pub(crate) comma: usize,
 }
 
-/// Check the whole `text` as [`check`] does, and note what the fixes need.
+/// Check the whole `text` without recovery, and note what the fixes need.
 pub(crate) fn scan(text: &str, config: &Config, keep_members: bool) -> (Vec<Problem>, Scan) {
     let mut scan = Scan {
         keep_members,
         ..Scan::default()
     };
-    let problems = walk_scan::<true>(text, 0..text.len(), config, None, Some(&mut scan)).problems;
+    let problems =
+        walk_scan::<true>(text, 0..text.len(), config, None, Some(&mut scan), false).problems;
     (problems, scan)
 }
 
@@ -150,34 +155,11 @@ fn walk_scan<'a, 's, const SCAN: bool>(
     config: &Config,
     sink: Option<&'s mut dyn FnMut(Event<'a>)>,
     scan: Option<&'s mut Scan>,
+    recover_document: bool,
 ) -> Walked {
     let dialect = config.dialect();
     let text = &text[..lines.end];
-    let mut parser = Parser::<SCAN> {
-        text,
-        bytes: text.as_bytes(),
-        pos: lines.start,
-        dialect,
-        json5: dialect.json5(),
-        json_lines: dialect == Dialect::JsonLines,
-        duplicate_key: config.severity(Rule::DuplicateKey),
-        invalid_number: config.severity(Rule::InvalidNumber),
-        invalid_code_point: config.severity(Rule::InvalidCodePoint),
-        max_depth: config.max_depth,
-        problems: Vec::new(),
-        stack: Vec::new(),
-        depth: 0,
-        events: sink,
-        scan,
-        endings: Endings {
-            severity: config.severity(Rule::MixedLineEndings),
-            first: None,
-            reported: false,
-        },
-        cr_mask: 0,
-        lf_fast: dialect != Dialect::JsonLines,
-        suppressions: Vec::new(),
-    };
+    let mut parser = Parser::<SCAN>::new(text, lines.start, config, sink, scan);
     if parser.endings.severity.is_on() {
         if parser.json_lines {
             // The ending of the first line, which a chunk of lines does not start with.
@@ -195,25 +177,17 @@ fn walk_scan<'a, 's, const SCAN: bool>(
     if lines.start == 0 {
         parser.byte_order_mark(config.severity(Rule::ByteOrderMark));
     }
-    let outcome = if parser.json_lines {
+    let mut resume = None;
+    let failure = if parser.json_lines {
         parser.json_lines(config.severity(Rule::MissingFinalNewline))
     } else {
-        parser.document()
-    };
+        parser.document((recover_document && config.max_syntax_errors > 1).then_some(&mut resume))
+    }
+    .err();
     let mut checked = usize::MAX;
-    if let Err(mut fail) = outcome {
+    if let Some(fail) = failure {
         checked = fail.offset;
-        parser.unclosed(&mut fail);
-        let end = parser.syntax_end(&fail);
-        parser.problems.push(Problem {
-            offset: fail.offset,
-            end,
-            severity: Severity::Error,
-            detail: Detail::Syntax(SyntaxError {
-                kind: fail.kind,
-                started: fail.started,
-            }),
-        });
+        parser.problems.push(parser.syntax_problem(fail));
     }
     let applied = if parser.suppressions.is_empty() {
         Applied::default()
@@ -237,10 +211,25 @@ fn walk_scan<'a, 's, const SCAN: bool>(
             scan.target = Some(target_ending(first, dialect));
         }
     }
+    if let Some(at) = resume
+        && let Some(first) = parser.problems.iter().find(|p| p.rule() == Rule::Syntax)
+    {
+        continuation::append(
+            text,
+            config,
+            at,
+            std::mem::take(&mut parser.stack),
+            parser.depth,
+            first.clone(),
+            &mut parser.problems,
+        );
+    }
     Walked {
         problems: parser.problems,
         first: parser.endings.first,
         hidden: applied.hidden,
+        #[cfg(test)]
+        lookahead_from: parser.lookahead_from,
     }
 }
 
@@ -251,6 +240,8 @@ struct Walked {
     first: Option<Eol>,
     /// Each problem a suppression hid, with the start of its comment.
     hidden: Vec<(usize, Problem)>,
+    #[cfg(test)]
+    lookahead_from: usize,
 }
 
 /// Check `text` as [`check`] does, and give the line ending `jsonvet fmt` writes: the file's
@@ -275,7 +266,8 @@ pub(crate) fn check_ending(
         mut problems,
         first,
         hidden,
-    } = walk_scan::<false>(text, 0..text.len(), config, None, None);
+        ..
+    } = walk_scan::<false>(text, 0..text.len(), config, None, None, false);
     if !severity.is_on() {
         problems.retain(|p| p.rule() != Rule::MixedLineEndings);
     }
@@ -339,6 +331,14 @@ struct Parser<'a, 's, const SCAN: bool> {
     duplicate_key: Severity,
     invalid_number: Severity,
     invalid_code_point: Severity,
+    /// Where a search may first run, or where the last search found a noncharacter. Strings
+    /// check every non-ASCII character until this is `usize::MAX`, when the rule is off or no
+    /// raw noncharacter is left.
+    lookahead_from: usize,
+    /// How many times strings stopped at a byte past ASCII, and where the scan began: together they
+    /// tell whether searching ahead for noncharacters pays (see [`dense_past_ascii`]).
+    non_ascii_stops: usize,
+    scan_start: usize,
     max_depth: usize,
     problems: Vec<Problem>,
     /// The open containers are `stack[..depth]`. Frames past `depth` are closed ones kept for
@@ -497,7 +497,99 @@ enum State {
     Done,
 }
 
-impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
+#[derive(Clone, Copy)]
+struct Resume {
+    state: State,
+    value_end: usize,
+    token_start: Option<usize>,
+}
+
+// Expand the grammar inside both loops so the first pass does not decode a step result on
+// every token. Only the failure branches record the position needed by continuation.
+macro_rules! grammar_step {
+    ($parser:ident, $state:ident, $end:ident, $read:ident, $done:expr) => {
+        match $state {
+            State::ArrayFirst | State::ArrayNext if $parser.peek() == Some(b']') => {
+                $read!($parser.close(']', $state == State::ArrayNext))
+            }
+            State::Value | State::ArrayFirst | State::ArrayNext => $read!($parser.value()),
+            State::ObjectFirst | State::ObjectNext if $parser.peek() == Some(b'}') => {
+                $read!($parser.close('}', $state == State::ObjectNext))
+            }
+            State::ObjectFirst | State::ObjectNext => {
+                $read!($parser.key());
+                State::Colon
+            }
+            State::Colon if $parser.peek() == Some(b':') => {
+                $parser.pos += 1;
+                State::Value
+            }
+            State::Colon => $read!(Err($parser.unexpected("`:`"))),
+            State::AfterValue => $read!($parser.after_value($end)),
+            State::Done => $done,
+        }
+    };
+}
+
+/// Decode exactly one object key, using the same escape rules as the checker.
+pub(crate) fn editor_key(text: &str, dialect: Dialect) -> Option<Cow<'_, str>> {
+    let config = Config::new(dialect).rule(Rule::InvalidCodePoint, Severity::Off);
+    let mut parser = Parser::<false>::new(text, 0, &config, None, None);
+    let key = parser.read_key(true).ok()??;
+    if parser.pos != text.len() {
+        return None;
+    }
+    match key {
+        Cow::Borrowed(bytes) => std::str::from_utf8(bytes).ok().map(Cow::Borrowed),
+        Cow::Owned(bytes) => String::from_utf8(bytes).ok().map(Cow::Owned),
+    }
+}
+
+impl<'a, 's, const SCAN: bool> Parser<'a, 's, SCAN> {
+    fn new(
+        text: &'a str,
+        pos: usize,
+        config: &Config,
+        sink: Option<&'s mut dyn FnMut(Event<'a>)>,
+        scan: Option<&'s mut Scan>,
+    ) -> Self {
+        let dialect = config.dialect();
+        Self {
+            text,
+            bytes: text.as_bytes(),
+            pos,
+            dialect,
+            json5: dialect.json5(),
+            json_lines: dialect == Dialect::JsonLines,
+            duplicate_key: config.severity(Rule::DuplicateKey),
+            invalid_number: config.severity(Rule::InvalidNumber),
+            invalid_code_point: config.severity(Rule::InvalidCodePoint),
+            lookahead_from: if config.severity(Rule::InvalidCodePoint).is_on() {
+                // Read at least 1/64 of this scan before searching ahead, so a syntax error near
+                // the start cannot force work on an unbounded suffix.
+                pos + (text.len() - pos).div_ceil(64)
+            } else {
+                usize::MAX
+            },
+            non_ascii_stops: 0,
+            scan_start: pos,
+            max_depth: config.max_depth,
+            problems: Vec::new(),
+            stack: Vec::new(),
+            depth: 0,
+            events: sink,
+            scan,
+            endings: Endings {
+                severity: config.severity(Rule::MixedLineEndings),
+                first: None,
+                reported: false,
+            },
+            cr_mask: 0,
+            lf_fast: dialect != Dialect::JsonLines,
+            suppressions: Vec::new(),
+        }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
@@ -590,6 +682,20 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
             };
             fail.kind = SyntaxKind::Unclosed { open, expected };
             fail.started = Some(frame.opened);
+        }
+    }
+
+    #[cold]
+    fn syntax_problem(&self, mut fail: Fail) -> Problem {
+        self.unclosed(&mut fail);
+        Problem {
+            offset: fail.offset,
+            end: self.syntax_end(&fail),
+            severity: Severity::Error,
+            detail: Detail::Syntax(SyntaxError {
+                kind: fail.kind,
+                started: fail.started,
+            }),
         }
     }
 
@@ -793,49 +899,76 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
 
     /// One document. A document only ends with every container closed, so in JSON Lines each
     /// line starts with an empty stack.
-    fn document(&mut self) -> Result<(), Fail> {
+    fn document(&mut self, resume: Option<&mut Option<Resume>>) -> Result<(), Fail> {
         let mut state = State::Value;
         loop {
-            // Where the last value ended, before any white space or comment after it.
             let value_end = self.pos;
-            self.trivia()?;
-            state = match state {
-                State::ArrayFirst | State::ArrayNext if self.peek() == Some(b']') => {
-                    self.close(']', state == State::ArrayNext)?
+            if let Err(fail) = self.trivia() {
+                if let Some(resume) = resume {
+                    *resume = Some(Resume {
+                        state,
+                        value_end,
+                        token_start: None,
+                    });
                 }
-                State::Value | State::ArrayFirst | State::ArrayNext => self.value()?,
-                State::ObjectFirst | State::ObjectNext if self.peek() == Some(b'}') => {
-                    self.close('}', state == State::ObjectNext)?
-                }
-                State::ObjectFirst | State::ObjectNext => {
-                    self.key()?;
-                    State::Colon
-                }
-                State::Colon if self.peek() == Some(b':') => {
-                    self.pos += 1;
-                    State::Value
-                }
-                State::Colon => return Err(self.unexpected("`:`")),
-                State::AfterValue => self.after_value(value_end)?,
-                State::Done => {
-                    return match self.peek() {
-                        None => Ok(()),
-                        Some(_) if self.line_end().is_some() => Ok(()),
-                        Some(_) if self.json_lines => Err(self.unexpected("the end of the line")),
-                        Some(_) => Err(self.unexpected("the end of the file")),
-                    };
-                }
+                return Err(fail);
+            }
+            let token_start = self.pos;
+            macro_rules! read {
+                ($read:expr) => {
+                    match $read {
+                        Ok(value) => value,
+                        Err(fail) => {
+                            if let Some(resume) = resume {
+                                *resume = Some(Resume {
+                                    state,
+                                    value_end,
+                                    token_start: Some(token_start),
+                                });
+                            }
+                            return Err(fail);
+                        }
+                    }
+                };
+            }
+            state = grammar_step!(self, state, value_end, read, {
+                read!(self.document_end());
+                return Ok(());
+            });
+        }
+    }
+
+    fn document_step(&mut self, state: State, value_end: usize) -> Result<Option<State>, Fail> {
+        macro_rules! read {
+            ($read:expr) => {
+                $read?
             };
+        }
+        Ok(Some(grammar_step!(
+            self,
+            state,
+            value_end,
+            read,
+            return self.document_end().map(|()| None)
+        )))
+    }
+
+    fn document_end(&self) -> Result<(), Fail> {
+        match self.peek() {
+            None => Ok(()),
+            Some(_) if self.line_end().is_some() => Ok(()),
+            Some(_) if self.json_lines => Err(self.unexpected("the end of the line")),
+            Some(_) => Err(self.unexpected("the end of the file")),
         }
     }
 
     /// The innermost open container.
     fn top(&self) -> Option<&Frame<'a>> {
-        self.stack[..self.depth].last()
+        self.stack.get(self.depth.wrapping_sub(1))
     }
 
     fn top_mut(&mut self) -> Option<&mut Frame<'a>> {
-        self.stack[..self.depth].last_mut()
+        self.stack.get_mut(self.depth.wrapping_sub(1))
     }
 
     /// The state after a complete value.
@@ -848,6 +981,11 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
     }
 
     /// `,` or the closing bracket after a value that ended at `value_end`.
+    #[expect(
+        clippy::inline_always,
+        reason = "sharing the grammar otherwise leaves this call in the release parser loop"
+    )]
+    #[inline(always)]
     fn after_value(&mut self, value_end: usize) -> Result<State, Fail> {
         let object = self.top().is_some_and(|f| f.container == Container::Object);
         match self.peek() {
@@ -899,7 +1037,7 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
     fn close(&mut self, close: char, after_comma: bool) -> Result<State, Fail> {
         if after_comma && !self.dialect.trailing_commas() {
             if SCAN && let Some(scan) = self.scan.as_deref_mut() {
-                scan.commas.push(scan.last_comma);
+                scan.commas.push((scan.last_comma, self.pos));
             } else {
                 return Err(self.fail(SyntaxKind::TrailingComma {
                     close,
@@ -948,6 +1086,11 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
         })
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "sharing the grammar otherwise leaves this call in the release parser loop"
+    )]
+    #[inline(always)]
     fn value(&mut self) -> Result<State, Fail> {
         let start = self.pos;
         let Some(b) = self.peek() else {
@@ -1001,7 +1144,7 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
                 Some(_) if self.line_end().is_some() => {
                     return Err(Fail::at(line_start, SyntaxKind::BlankLine));
                 }
-                Some(_) => self.document()?,
+                Some(_) => self.document(None)?,
             }
             if let Some(len) = self.line_end() {
                 if self.endings.severity.is_on() {
@@ -1017,6 +1160,11 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
 
     // --- keys and duplicates ---------------------------------------------------------------
 
+    #[expect(
+        clippy::inline_always,
+        reason = "sharing the grammar otherwise leaves this call in the release parser loop"
+    )]
+    #[inline(always)]
     fn key(&mut self) -> Result<(), Fail> {
         let start = self.pos;
         // Without the duplicate check, quoted keys are only scanned: nothing reads their value.
@@ -1073,30 +1221,32 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
     }
 
     /// Report `key`, found at `start`, if the current object already has it; record it if not.
+    #[inline]
     fn check_duplicate(&mut self, start: usize, key: &Key<'a>) {
-        let Some(frame) = self.top_mut() else {
-            return;
-        };
-        match frame.keys.first_or_insert(key, start) {
-            None => {}
-            Some(first) => {
-                // Each open container's step to its child, then the duplicate key itself.
-                let stack = &self.stack[..self.depth];
-                let path = path::path_of(stack.len(), |i| match stack.get(i + 1) {
-                    None => PathStep::Key(key),
-                    Some(_) => match stack[i].container {
-                        Container::Object => PathStep::Key(&stack[i].current_key),
-                        Container::Array => PathStep::Index(stack[i].element_index),
-                    },
-                });
-                self.report(
-                    start,
-                    self.pos,
-                    self.duplicate_key,
-                    Detail::DuplicateKey { first, path },
-                );
-            }
+        if let Some(frame) = self.top_mut()
+            && let Some(first) = frame.keys.first_or_insert(key, start)
+        {
+            self.duplicate_problem(start, first, key);
         }
+    }
+
+    #[cold]
+    fn duplicate_problem(&mut self, start: usize, first: usize, key: &Key<'a>) {
+        // Each open container's step to its child, then the duplicate key itself.
+        let stack = &self.stack[..self.depth];
+        let path = path::path_of(stack.len(), |i| match stack.get(i + 1) {
+            None => PathStep::Key(key),
+            Some(_) => match stack[i].container {
+                Container::Object => PathStep::Key(&stack[i].current_key),
+                Container::Array => PathStep::Index(stack[i].element_index),
+            },
+        });
+        self.report(
+            start,
+            self.pos,
+            self.duplicate_key,
+            Detail::DuplicateKey { first, path },
+        );
     }
 
     fn identifier_start(&self, at: usize) -> bool {
@@ -1168,8 +1318,8 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
         self.pos += 1;
         let mut decoded: Option<Vec<u8>> = None;
         let mut run_start = self.pos;
-        let ascii_only = self.invalid_code_point.is_on();
-        let stops = string_stops(quote, self.json5, ascii_only);
+        let mut ascii_only = self.lookahead_from != usize::MAX;
+        let mut stops = string_stops(quote, self.json5, ascii_only);
         loop {
             self.pos += plain_bytes(&self.bytes[self.pos..], stops, quote, ascii_only);
             let Some(b) = self.peek() else {
@@ -1217,6 +1367,21 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
                 // Past ASCII: string_stops stops there only with the invalid-code-point check on.
                 _ => {
                     debug_assert!(b >= 0x80 && self.invalid_code_point.is_on());
+                    // Past the last noncharacter found, in text dense past ASCII: find the next
+                    // one. Without one, the rest of this string and every string after it pass
+                    // bytes past ASCII as plain JSON does. Sparse text keeps stopping here, which
+                    // costs less than a search.
+                    self.non_ascii_stops += 1;
+                    if self.pos >= self.lookahead_from
+                        && dense_past_ascii(self.non_ascii_stops, self.pos - self.scan_start)
+                    {
+                        self.lookahead_from = find_noncharacter(&self.text[self.pos..])
+                            .map_or(usize::MAX, |at| self.pos + at);
+                        if self.lookahead_from == usize::MAX {
+                            ascii_only = false;
+                            stops = string_stops(quote, self.json5, false);
+                        }
+                    }
                     let c = self.char_at(self.pos);
                     if is_noncharacter(u32::from(c)) {
                         self.report(
@@ -1312,10 +1477,19 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
             _ => {
                 let c = self.char_at(at + 1);
                 self.pos = at + 1 + c.len_utf8();
+                let code_point = u32::from(c);
+                if is_noncharacter(code_point) {
+                    self.report(
+                        at,
+                        self.pos,
+                        self.invalid_code_point,
+                        Detail::InvalidCodePoint { code_point },
+                    );
+                }
                 Ok(if c == '\u{2028}' || c == '\u{2029}' {
                     None
                 } else {
-                    Some(u32::from(c))
+                    Some(code_point)
                 })
             }
         }
@@ -1515,7 +1689,7 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
     #[inline(never)]
     fn not_literal(&mut self, word: &'static str, instead: &'static str) -> Result<(), Fail> {
         let start = self.pos;
-        for &expected in &word.as_bytes()[1..word.len() - 1] {
+        for expected in word.trim_matches('`').bytes() {
             if self.peek() != Some(expected) {
                 // A different word, such as `None` for `NaN`, shows whole; a cut-off `nul` or
                 // `nul]` still says which literal it started.
@@ -1597,21 +1771,25 @@ impl<'a, const SCAN: bool> Parser<'a, '_, SCAN> {
     /// dialect (see [`ends_trivia`]). It cut instructions by 21% on minified JSON.
     #[inline]
     fn trivia(&mut self) -> Result<(), Fail> {
-        if self.peek().is_none_or(ends_trivia) {
+        let Some(byte) = self.peek() else {
+            return Ok(());
+        };
+        if ends_trivia(byte) {
             return Ok(());
         }
         // The two common runs before a token are skipped here, as the call costs more than they
         // do: one space, as after `:`, and a line break plus an indent of spaces.
-        if self.peek() == Some(b' ')
-            && self.bytes[self.pos..]
-                .get(1)
+        if byte == b' '
+            && self
+                .bytes
+                .get(self.pos + 1)
                 .is_some_and(|&b| ends_trivia(b))
         {
             self.pos += 1;
             return Ok(());
         }
-        if self.peek() == Some(b'\n') && self.lf_fast {
-            let rest = &self.bytes[self.pos..][1..];
+        if byte == b'\n' && self.lf_fast {
+            let rest = &self.bytes[self.pos + 1..];
             if let Some(run) = rest.iter().position(|&b| b != b' ')
                 && ends_trivia(rest[run])
             {
@@ -1757,7 +1935,7 @@ fn ends_trivia(b: u8) -> bool {
     b > b' ' && b != b'/' && b < 0x80
 }
 
-/// Byte classes for [`string_stops`]: the bits a byte carries in [`STRING_CLASS`].
+/// Byte classes for [`string_stops`]: the bits a byte has in [`STRING_CLASS`].
 const DOUBLE_QUOTE: u8 = 1;
 const SINGLE_QUOTE: u8 = 2;
 const BACKSLASH: u8 = 4;
@@ -1798,6 +1976,63 @@ fn string_stops(quote: u8, json5: bool, ascii_only: bool) -> u8 {
     let control = if json5 { 0 } else { CONTROL };
     let high = if ascii_only { NON_ASCII } else { 0 };
     quote | BACKSLASH | LINE_BREAK | control | high
+}
+
+/// Whether `stops` bytes past ASCII in the first `scanned` bytes make a search ahead for
+/// noncharacters cheaper than stopping at each one. In the I-JSON timing of the bench files, text
+/// with a byte past ASCII every 3 to 20 bytes (CJK, tweets) was 10 to 57% faster with the search,
+/// and text with one every 4,000 or more (an accent per paragraph) was up to 7% slower.
+fn dense_past_ascii(stops: usize, scanned: usize) -> bool {
+    const MIN_STOPS: usize = 64;
+    const BYTES_PER_STOP: usize = 64;
+    stops >= MIN_STOPS && stops.saturating_mul(BYTES_PER_STOP) >= scanned
+}
+
+/// Where the first noncharacter in `text` starts. Each one is U+FDD0 to U+FDEF (`EF B7 90` to
+/// `EF B7 AF`) or ends in `BF BE` or `BF BF`, so 256-byte blocks past ASCII are first searched for
+/// those byte pairs with branchless folds that compile to vector compares; a block with a pair is
+/// then decoded, since other characters such as U+1FFE share the pairs.
+#[cold]
+#[inline(never)]
+#[expect(
+    clippy::needless_bitwise_bool,
+    reason = "no branch per byte, so the fold compiles to vector compares"
+)]
+fn find_noncharacter(text: &str) -> Option<usize> {
+    const BLOCK: usize = 256;
+    let pair = |a: u8, b: u8| (a == 0xEF) & (b == 0xB7) | (a == 0xBF) & (b | 1 == 0xBF);
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    // The pairs that start in the block need one byte past it.
+    while let Some(window) = bytes.get(at..=at + BLOCK) {
+        let block = &window[..BLOCK];
+        // A pair that starts with an ASCII byte is none, so mostly ASCII text skips the pairs.
+        let found = block.iter().fold(0, |any, &b| any | b) >= 0x80
+            && block
+                .iter()
+                .zip(&window[1..])
+                .fold(false, |found, (&a, &b)| found | pair(a, b));
+        if found && let Some(at) = decode_noncharacter(text, at, at + BLOCK) {
+            return Some(at);
+        }
+        at += BLOCK;
+    }
+    decode_noncharacter(text, at, bytes.len())
+}
+
+/// Where the first noncharacter starts among the characters that start in `text[from..to]` and
+/// the one running into it.
+fn decode_noncharacter(text: &str, from: usize, to: usize) -> Option<usize> {
+    let start = (0..=from)
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0);
+    text.get(start..)
+        .unwrap_or_default()
+        .char_indices()
+        .take_while(|&(i, _)| start + i < to)
+        .find(|&(_, c)| is_noncharacter(u32::from(c)))
+        .map(|(i, _)| start + i)
 }
 
 /// How many bytes at the start of `bytes` a string can pass without a decision: none of them is
@@ -1850,12 +2085,66 @@ fn push_wtf8(buffer: &mut Vec<u8>, code_point: u32) {
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::{digit_run, plain_bytes, plain_run, string_stops};
+
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn digit_run_matches_byte_scan() {
+        let word: u64 = kani::any();
+        let bytes = word.to_le_bytes();
+        let expected = bytes
+            .iter()
+            .position(|byte| !byte.is_ascii_digit())
+            .unwrap_or(bytes.len());
+        assert_eq!(digit_run(word), expected);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn plain_string_scan_classifies_each_byte() {
+        let byte: u8 = kani::any();
+        let quote = if kani::any() { b'"' } else { b'\'' };
+        let json5: bool = kani::any();
+        let ascii_only: bool = kani::any();
+        let should_stop = byte == quote
+            || matches!(byte, b'\\' | b'\n' | b'\r')
+            || (!json5 && byte < b' ')
+            || (ascii_only && !byte.is_ascii());
+
+        let stops = string_stops(quote, json5, ascii_only);
+        assert_eq!(
+            plain_bytes(&[byte], stops, quote, ascii_only),
+            usize::from(!should_stop)
+        );
+    }
+
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn plain_string_block_skips_only_bytes_without_stops() {
+        let block: [u8; 16] = kani::any();
+        let quote = if kani::any() { b'"' } else { b'\'' };
+        let ascii_only: bool = kani::any();
+        let safe = (0..block.len()).all(|index| {
+            let byte = block[index];
+            byte != quote && byte != b'\\' && byte >= b' ' && (!ascii_only || byte.is_ascii())
+        });
+
+        assert_eq!(
+            plain_run(&block, quote, ascii_only),
+            if safe { 16 } else { 0 }
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::hash::RandomState;
 
     use super::{
-        Key, Keys, LINEAR_KEYS, digit_run, plain_bytes, plain_run, short_hash, spread, string_stops,
+        Key, Keys, LINEAR_KEYS, decode_noncharacter, dense_past_ascii, digit_run,
+        find_noncharacter, plain_bytes, plain_run, short_hash, spread, string_stops, walk_scan,
     };
 
     #[test]
@@ -1880,6 +2169,106 @@ mod tests {
             }
         }
         assert_eq!(digit_run(u64::from_le_bytes(*b"12345678")), 8);
+    }
+
+    #[test]
+    fn noncharacter_lookahead_returns_the_first_byte_offset() {
+        let ordinary = "a".repeat(520) + "é\u{1ffe}\u{fdf0}";
+        assert_eq!(find_noncharacter(&ordinary), None);
+        for at in [0, 1, 253, 254, 255, 256, 257, 511, 512] {
+            for c in [
+                '\u{fdd0}',
+                '\u{fffe}',
+                '\u{ffff}',
+                '\u{3ffff}',
+                '\u{10ffff}',
+            ] {
+                let text = format!("{}{c}{ordinary}\u{fdef}", "a".repeat(at));
+                assert_eq!(find_noncharacter(&text), Some(at), "{c:?} at {at}");
+            }
+        }
+        assert_eq!(
+            find_noncharacter(&format!("{ordinary}\u{fdef}")),
+            Some(ordinary.len())
+        );
+    }
+
+    #[test]
+    fn noncharacter_decoder_checks_crossing_characters_but_stops_at_the_end() {
+        let text = "é\u{fdd0}\u{ffff}";
+        assert_eq!(decode_noncharacter(text, 0, 2), None);
+        assert_eq!(decode_noncharacter(text, 3, 5), Some(2));
+        assert_eq!(decode_noncharacter(text, 5, text.len()), Some(5));
+    }
+
+    #[test]
+    fn string_lookahead_caches_an_absolute_offset_and_clears_it_after_the_last_match() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        // 64 two-byte characters: dense enough to search from the 64th, at byte 127.
+        let dense = "é".repeat(64);
+        let text = format!("\"{dense}\u{fdd0}\"");
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None, false);
+        assert_eq!(walked.lookahead_from, 129);
+        assert_eq!(walked.problems.len(), 1);
+
+        let text = format!("\"{dense}\u{fdd0}中\"");
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None, false);
+        assert_eq!(walked.lookahead_from, usize::MAX);
+        assert_eq!(walked.problems.len(), 1);
+    }
+
+    #[test]
+    fn dense_prefix_does_not_send_lookahead_past_an_early_syntax_error() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        let dense = "漢".repeat(64);
+        let suffix = "a".repeat(16_384);
+        let text = format!("[\"{dense}\",?,\"{suffix}\u{10ffff}\"]");
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None, false);
+
+        assert_eq!(walked.problems.len(), 1);
+        assert_eq!(walked.problems[0].rule(), crate::Rule::Syntax);
+        assert_eq!(walked.problems[0].offset(), dense.len() + 4);
+        assert_eq!(walked.lookahead_from, text.len().div_ceil(64));
+    }
+
+    #[test]
+    fn sparse_text_past_ascii_checks_each_character_without_searching() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        // One accent per 100 bytes: below one per 64, so no search, yet both noncharacters count.
+        let row = format!("\"{}é\"", "a".repeat(97));
+        let text = format!(
+            "[{},\"\u{fdd0}\",{row},\"\u{ffff}\"]",
+            vec![row.as_str(); 100].join(",")
+        );
+        let walked = walk_scan::<false>(&text, 0..text.len(), &config, None, None, false);
+        assert_eq!(walked.lookahead_from, text.len().div_ceil(64));
+        assert_eq!(walked.problems.len(), 2);
+    }
+
+    #[test]
+    fn density_counts_only_the_bytes_this_scan_has_read() {
+        let config = crate::Config::new(crate::Dialect::IJson);
+        // A JSON Lines chunk starts mid-file: the 10,000 bytes before it do not dilute it.
+        let pad = " ".repeat(10_000);
+        let text = format!("{pad}\"{}\u{fdd0}\"", "é".repeat(64));
+        let walked = walk_scan::<false>(&text, 10_000..text.len(), &config, None, None, false);
+        assert_eq!(walked.lookahead_from, 10_129);
+
+        let row = format!("\"{}é\"", "a".repeat(97));
+        let text = format!("{pad}[{}]", vec![row.as_str(); 100].join(","));
+        let walked = walk_scan::<false>(&text, 10_000..text.len(), &config, None, None, false);
+        assert_eq!(
+            walked.lookahead_from,
+            10_000 + (text.len() - 10_000).div_ceil(64)
+        );
+    }
+
+    #[test]
+    fn a_search_pays_from_64_stops_at_one_per_64_bytes() {
+        assert!(dense_past_ascii(64, 64 * 64));
+        assert!(!dense_past_ascii(64, 64 * 64 + 1));
+        assert!(!dense_past_ascii(63, 2));
+        assert!(dense_past_ascii(usize::MAX, usize::MAX));
     }
 
     // A hash that lost its spread still finds every duplicate, only in quadratic time, which a

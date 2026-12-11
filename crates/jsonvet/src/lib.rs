@@ -32,6 +32,7 @@
 //! `unused-suppression` problem.
 
 mod dialect;
+mod editor;
 mod event;
 mod fixes;
 mod format;
@@ -39,18 +40,23 @@ mod messages;
 mod parse;
 mod path;
 mod problem;
+mod recover;
 mod report;
 mod rule;
 mod suggest;
 mod suppress;
+mod tokens;
 mod unicode;
 mod utf16;
 
 pub use dialect::{Dialect, UnknownDialect};
+pub use editor::{
+    Cursor, CursorKind, EditorStep, editor_cursor, editor_existing_keys, editor_schema,
+};
 pub use event::{Event, EventKind};
 #[doc(hidden)]
 pub use fixes::{Fix, Fixed, try_fix};
-pub use format::{FormatError, FormatOptions, Indent, format};
+pub use format::{FormatError, FormatOptions, Indent, format, format_file};
 pub use messages::{MESSAGES, fill};
 pub use path::{PathStep, json_path, key_text};
 pub use problem::{Problem, Related, RelatedKind};
@@ -61,8 +67,9 @@ pub use unicode::is_hidden;
 #[doc(hidden)]
 pub use utf16::Utf16Index;
 
-/// Check one text and return every problem in it, in document order. Checking stops at the
-/// first syntax error; problems found before it stay in the report.
+/// Check one text and return its problems in document order. The report includes up to 100 syntax
+/// errors. After the first syntax error, checking reports only more syntax errors where it can
+/// continue reliably.
 pub fn check<'a>(text: &'a str, config: &Config) -> Report<'a> {
     let problems = parse::check(text, config, false).0;
     Report::new(text, problems, config.dialect() == Dialect::Json5)
@@ -120,7 +127,8 @@ pub fn parse_with<'a>(
     config: &Config,
     sink: &mut dyn FnMut(Event<'a>),
 ) -> Report<'a> {
-    let problems = parse::walk(text, 0..text.len(), config, Some(sink));
+    let mut problems = parse::walk(text, 0..text.len(), config, Some(sink));
+    recover::json_lines(text, config, &mut problems);
     Report::new(text, problems, config.dialect() == Dialect::Json5)
 }
 
@@ -154,7 +162,7 @@ pub fn line_parts(text: &str, parts: usize) -> Vec<std::ops::Range<usize>> {
 #[doc(hidden)]
 pub struct Lines {
     problems: Vec<Problem>,
-    syntax_error: bool,
+    failed: Option<Config>,
 }
 
 impl Lines {
@@ -162,13 +170,12 @@ impl Lines {
     ///
     /// Public for jsonvet-cli only and outside the semver contract: it can change in any release.
     pub fn syntax_error(&self) -> bool {
-        self.syntax_error
+        self.failed.is_some()
     }
 }
 
-/// Check the `lines` of a JSON Lines `text`, one of its [`line_parts`], as [`parse`] would
-/// within the whole text, and hand each of their values to `sink` as an event, in order, as it
-/// is read. Lines with a syntax error give the events before it.
+/// Check the `lines` of a JSON Lines `text`, one of its [`line_parts`], and hand their values to
+/// `sink` as events, in order, up to the first syntax error. [`join_lines`] runs any recovery.
 ///
 /// Public for jsonvet-cli only and outside the semver contract: it can change in any release.
 #[doc(hidden)]
@@ -180,16 +187,17 @@ pub fn parse_lines<'a>(
 ) -> Lines {
     debug_assert_eq!(config.dialect(), Dialect::JsonLines);
     let problems = parse::walk(text, lines, config, sink);
-    let syntax_error = problems.iter().any(|p| p.rule() == Rule::Syntax);
-    Lines {
-        problems,
-        syntax_error,
-    }
+    // Schema validation can lower the depth limit for a part. Recovery must use that limit too.
+    let failed = problems
+        .iter()
+        .any(|p| p.rule() == Rule::Syntax)
+        .then(|| config.clone());
+    Lines { problems, failed }
 }
 
 /// The report of a JSON Lines `text` from its [`line_parts`] checked in order, the same as
-/// [`parse`] gives for the whole text: problems end at the first syntax error. Also whether
-/// there is one, after which [`parse`] gives no events.
+/// [`parse`] gives for the whole text. Also whether there is a syntax error, after which
+/// [`parse`] gives no events. Recovery, when enabled, runs once for the whole file.
 ///
 /// Public for jsonvet-cli only and outside the semver contract: it can change in any release.
 #[doc(hidden)]
@@ -204,7 +212,8 @@ pub fn join_lines(text: &str, parts: Vec<Lines>) -> (Report<'_>, bool) {
             part.problems.retain(|p| p.rule() != Rule::MixedLineEndings);
         }
         problems.append(&mut part.problems);
-        if part.syntax_error {
+        if let Some(config) = part.failed {
+            recover::json_lines(text, &config, &mut problems);
             return (Report::new(text, problems, false), true);
         }
     }

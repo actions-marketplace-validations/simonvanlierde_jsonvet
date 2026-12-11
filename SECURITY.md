@@ -41,7 +41,7 @@ complete, as 1.4's are, so a CI log can be large.
 
 ## Report a vulnerability
 
-Please report it privately through
+Report a vulnerability privately through
 [GitHub's vulnerability reporting](https://github.com/simonvanlierde/jsonvet/security/advisories/new),
 not in a public issue or pull request. Include the file, or the smallest part of it that still
 shows the problem, the command you ran, the jsonvet version (`jsonvet --version`) and the impact
@@ -73,33 +73,37 @@ Out of scope:
 
 ## Supported versions
 
-Fixes go into the newest release only, currently 3.x. The `check-json5` package installs the
-same code.
+Fixes go into the newest jsonvet release.
 
 ## Verifying a release
 
-Every file a release builds has a build provenance attestation: the PyPI wheels and sdist, the
-binary archives on the GitHub release, and its SBOM. It records that the file came from this
-repository's `release.yml`, for that tag. Releases up to 3.0.0 have no attestations. To check a
-file, use the [GitHub CLI](https://cli.github.com/):
+From 3.1.0, releases have build provenance for the PyPI wheels and sdist, binary archives, SBOM
+and `SHA256SUMS`. VS Code extensions have it from their first release in 4.1.0. Provenance records
+that a file came from this repository's `release.yml` for the release tag. To check a file, use
+the [GitHub CLI](https://cli.github.com/):
 
 ```bash
 gh attestation verify jsonvet-x86_64-unknown-linux-gnu.tar.gz --repo simonvanlierde/jsonvet \
-  --signer-workflow simonvanlierde/jsonvet/.github/workflows/release.yml
+  --signer-workflow simonvanlierde/jsonvet/.github/workflows/release.yml \
+  --source-ref refs/tags/v4.0.0
 ```
 
-The same works on a wheel downloaded from PyPI (`pip download jsonvet --no-deps`). The release
-also holds the attestations as `jsonvet.intoto.jsonl`, so `--bundle jsonvet.intoto.jsonl` checks a
-file without asking GitHub for them. The binaries and the jsonvet wheels also have an attestation
-of the SBOM, `jsonvet.cdx.intoto.jsonl` on the release: add
-`--predicate-type https://cyclonedx.org/bom` to check it. PyPI also
-shows the wheels' own PEP 740 attestations on each file's page. To check downloaded archives
-against the release's checksums, run `sha256sum --check --ignore-missing SHA256SUMS`.
+Use the tag of the release you downloaded.
+
+The same works on a wheel downloaded from PyPI (`pip download jsonvet --no-deps`). From 3.5.0,
+releases include the build provenance bundle. Add `--bundle jsonvet.intoto.jsonl` to use it
+instead of fetching attestations from GitHub.
+
+From 3.5.0, the binaries and jsonvet wheels also have a separate SBOM attestation. Add
+`--predicate-type https://cyclonedx.org/bom` to check it. If you use a downloaded bundle, pass
+`--bundle jsonvet.cdx.intoto.jsonl` instead of the build provenance bundle.
+
+PyPI shows the wheels' own PEP 740 attestations on each file's page. To check downloaded
+archives against the release's checksums, run `sha256sum --check --ignore-missing SHA256SUMS`.
 
 The Linux and macOS binaries also embed their dependency list, so a scanner can check an
 installed binary: `cargo audit bin $(command -v jsonvet)` (`cargo install cargo-audit`).
 
-The GitHub Action runs this check on the wheel it downloads, and stops if it fails. It cannot pin
-a hash instead, because the wheels are built after the tag it is pinned to. Without `gh` on the
-runner it installs the wheel unchecked ([reference](docs/usage.md#github-action)), but someone who
-controls the package index cannot bring that about: only the runner's owner can remove `gh`.
+The GitHub Action checks that the wheel it downloads has provenance from `release.yml` on a
+version tag, and stops if verification fails. It does not pin the exact source tag as the command
+above does. See the [Action reference](docs/usage.md#github-action) for when it skips verification.

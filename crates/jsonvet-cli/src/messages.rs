@@ -37,11 +37,20 @@ const LOCALES: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/locales.rs"
 const ENGLISH: &[(&str, &str)] = &[
     (
         "catalog.cache-link",
-        "the SchemaStore cache directory must not be a symbolic link",
+        "the schema cache directory must not be a symbolic link",
     ),
     (
         "catalog.no-cache",
-        "--schema-catalog needs XDG_CACHE_HOME, HOME or LOCALAPPDATA for its cache",
+        "schema downloads need XDG_CACHE_HOME, HOME or LOCALAPPDATA for their cache",
+    ),
+    (
+        "remote.origin",
+        "{url} is not under a remote-schemas prefix of your own config file",
+    ),
+    ("remote.download", "cannot download {url}: {error}"),
+    (
+        "remote.unusable",
+        "{file}: checked without a schema, because its $schema {url} cannot be used: {error}",
     ),
     (
         "catalog.invalid",
@@ -51,30 +60,89 @@ const ENGLISH: &[(&str, &str)] = &[
         "catalog.origin",
         "unsupported catalog URL {url}: only HTTPS on schemastore.org, www.schemastore.org and json.schemastore.org is supported",
     ),
-    ("catalog.timeout", "SchemaStore request exceeded 30 seconds"),
+    ("catalog.timeout", "download exceeded 30 seconds"),
     (
         "catalog.redirect",
-        "unsupported redirect or more than three SchemaStore redirects",
+        "unsupported redirect or more than three redirects",
     ),
-    (
-        "catalog.too-large",
-        "SchemaStore response exceeds its size limit",
-    ),
-    (
-        "catalog.stale",
-        "warning: using stale cached {url}: {error}",
-    ),
+    ("catalog.too-large", "download exceeds its size limit"),
+    ("catalog.stale", "using stale cached {url}: {error}"),
     (
         "catalog.skipped",
         "not tried after an earlier download failed: {error}",
     ),
     (
-        "catalog.cache-write",
-        "warning: cannot cache {url}: {error}",
+        "catalog.unusable",
+        "{file}: checked without a schema, because the catalog schema {url} cannot be used: {error}",
+    ),
+    ("catalog.cache-write", "cannot cache {url}: {error}"),
+    (
+        "catalog.cache-unusable",
+        "the cached copy of {url} cannot be used: {error}",
     ),
     (
         "catalog.fetch",
         "cannot load {url} and no usable cached copy exists: {error}",
+    ),
+    (
+        "inspect.both",
+        "Discovery: included\nExplicit path: included\n{policy}",
+    ),
+    (
+        "inspect.different",
+        "Discovery: included as {path}\n{walked}\n\nExplicit path: included\n{explicit}",
+    ),
+    (
+        "inspect.excluded",
+        "Discovery: excluded ({reason})\nExplicit path: included (bypasses discovery)\n{policy}",
+    ),
+    (
+        "inspect.policy",
+        "Config: {config}\nDialect: {dialect} ({source})\nSchema: {schema}",
+    ),
+    ("inspect.source", "{path} ({source})"),
+    ("inspect.config", "config"),
+    ("inspect.automatic", "automatic"),
+    ("inspect.auto", "{source}, auto"),
+    ("inspect.none", "none"),
+    ("inspect.no-schema", "none ({reason})"),
+    ("inspect.outside", "outside the current directory"),
+    ("inspect.not-regular", "not a regular file in the walk"),
+    ("inspect.symlink", "the walk does not follow symlinks"),
+    ("inspect.name", "not a supported file name"),
+    ("inspect.ignored", "excluded by an ignore rule"),
+    ("inspect.hidden", "hidden"),
+    ("inspect.config-exclude", "excluded by the exclude setting"),
+    ("inspect.catalog", "SchemaStore, from cached index"),
+    ("inspect.remote", "$schema, allowed by remote-schemas"),
+    (
+        "inspect.catalog-unknown",
+        "unknown (SchemaStore enabled, no usable fresh cached index)",
+    ),
+    (
+        "inspect.catalog-blocked",
+        "the matching SchemaStore URL is not allowed",
+    ),
+    (
+        "inspect.catalog-no-match",
+        "no match in the cached SchemaStore index",
+    ),
+    (
+        "inspect.lines",
+        "a document $schema does not apply to JSON Lines",
+    ),
+    (
+        "inspect.no-local",
+        "no local $schema or allowed $schema URL",
+    ),
+    (
+        "inspect.syntax",
+        "syntax errors prevent using the local $schema",
+    ),
+    ("inspect.missing", "local $schema {path} is missing"),
+    (
+        "inspect.missing-required",
+        "local $schema {path} is missing, an error with --require-schema-files",
     ),
     ("help", crate::args::HELP),
     ("related.first-at", "first at {line}:{column}"),
@@ -84,14 +152,30 @@ const ENGLISH: &[(&str, &str)] = &[
     ("related.opened-here", "opened here"),
     ("related.starts-here", "starts here"),
     ("hint.did-you-mean", " (did you mean `{name}`?)"),
+    (
+        "error.inspect-file",
+        "--inspect takes one file path, not a directory or standard input",
+    ),
+    (
+        "error.inspect-options",
+        "--inspect takes only file policy options: --config, --no-config, --dialect, --schema, --schema-catalog and --require-schema-files",
+    ),
     ("error.usage", "{error}\n\nRun `jsonvet --help` for usage."),
     (
         "error.format",
-        "--format takes text, sarif or json, not `{value}`{hint}",
+        "--format takes text, sarif, json, jsonl or gitlab, not `{value}`{hint}",
+    ),
+    (
+        "error.gitlab-path",
+        "GitLab Code Quality needs a UTF-8 path inside the checkout: `{path}`",
     ),
     (
         "error.color",
         "--color takes auto, always or never, not `{value}`{hint}",
+    ),
+    (
+        "error.info-format",
+        "--list-rules and --explain print text only, so --format cannot be combined with them",
     ),
     (
         "error.max-warnings",
@@ -158,6 +242,18 @@ const ENGLISH: &[(&str, &str)] = &[
     ),
     ("config.rules-type", "`rules` must be a table"),
     (
+        "config.remote-schemas-type",
+        "`remote-schemas` must be an array of HTTPS URLs",
+    ),
+    (
+        "config.remote-schemas-url",
+        "`remote-schemas` takes HTTPS URLs with no user, query, fragment or `..`: {url}",
+    ),
+    (
+        "config.remote-schemas-project",
+        "`remote-schemas` is allowed only in your own config file or one named with --config",
+    ),
+    (
         "config.dialects-type",
         "`dialects` must be an array of tables",
     ),
@@ -176,7 +272,7 @@ const ENGLISH: &[(&str, &str)] = &[
     ),
     (
         "config.format-unknown-key",
-        "unknown key `{key}`{hint} in `format`; expected indent, width, normalize-json5, bracket-spacing or fill-numbers",
+        "unknown key `{key}`{hint} in `format`; expected indent, width, normalize-json5, bracket-spacing, fill-numbers or sort-keys",
     ),
     (
         "config.format-indent",
@@ -193,6 +289,10 @@ const ENGLISH: &[(&str, &str)] = &[
     (
         "config.format-fill-numbers",
         "`format.fill-numbers` must be true or false",
+    ),
+    (
+        "config.format-sort-keys",
+        "`format.sort-keys` must be true or false",
     ),
     (
         "config.format-normalize",
@@ -269,8 +369,12 @@ const ENGLISH: &[(&str, &str)] = &[
     ),
     (
         "schema.missing",
-        "note: the schema {path} that a `$schema` names does not exist, so the files that name \
+        "the schema {path} that a `$schema` names does not exist, so the files that name \
          it are checked without it",
+    ),
+    (
+        "schema.missing-required",
+        "the schema {path} that `$schema` names does not exist",
     ),
     (
         "schema.unreadable",
@@ -382,9 +486,10 @@ const ENGLISH: &[(&str, &str)] = &[
     (
         "rule.syntax.explanation",
         "The file is not valid in its dialect: a missing or extra comma, a comment in strict \
-         JSON, an unclosed string. jsonvet reports the first one and stops there, since what \
-         follows cannot be read reliably. --fix removes a trailing comma where the \
-         dialect forbids it.\n\n  Bad (json):  {\"a\": 1,}\n  Good (json): {\"a\": 1}",
+         JSON, an unclosed string. jsonvet reports up to 100 syntax errors per file. After the \
+         first, it looks only for more syntax errors and can stop early if it cannot reliably \
+         continue. If trailing commas are the only syntax errors, --fix can remove them.\n\n  \
+         Bad (json):  {\"a\": 1,}\n  Good (json): {\"a\": 1}",
     ),
     (
         "rule.duplicate-key.explanation",
@@ -432,10 +537,11 @@ const ENGLISH: &[(&str, &str)] = &[
         "rule.unused-suppression.explanation",
         "In jsonc, jwcc and json5, a comment jsonvet-ignore RULE turns RULE off for the next \
          line that starts with a token. Name more rules with commas, and give a reason after --. \
-         This rule reports a name in such a comment that hides nothing, is no rule, is a rule \
-         that is always an error (syntax, unreadable or schema), is a rule about the whole \
-         file (byte-order-mark, mixed-line-endings or missing-final-newline), or repeats a rule \
-         that an earlier name already gives for the same line. A name whose rule \
+         This rule reports a name in such a comment that hides nothing, is no rule, or repeats a \
+         rule that an earlier name already gives for the same line. It also reports a name for a \
+         rule that is always an error (syntax, unreadable or schema) and a name for a rule \
+         about the whole file (byte-order-mark, mixed-line-endings or \
+         missing-final-newline). A name whose rule \
          is off for the file is not reported. A suppression that names unused-suppression hides \
          nothing, so it is reported too.\n\n  Bad:  {\"a\": 1, // \
          jsonvet-ignore duplicate-key<newline>\"b\": 2}\n  Good: {\"a\": 1,<newline>\"b\": 2}",
@@ -443,10 +549,11 @@ const ENGLISH: &[(&str, &str)] = &[
     (
         "rule.schema.explanation",
         "A value the file's JSON Schema rejects, such as a missing required key or a string \
-         where the schema wants a number. The schema comes from --schema, the config file's \
-         schemas or a local $schema in the file, then falls back to SchemaStore when \
-         --schema-catalog is on. Always an error: --error, --warn, --ignore and settings \
-         files do not take this rule.",
+         where the schema wants a number. The schema comes from --schema, a schemas entry \
+         or the file's $schema (a local path or an allowed URL). With --schema-catalog, \
+         SchemaStore is the fallback. If a SchemaStore schema or a schema at an allowed URL \
+         cannot be used, a note explains why the file was checked without it. Always an error: \
+         --error, --warn, --ignore and settings files do not take this rule.",
     ),
     (
         "rule.unreadable.explanation",
@@ -697,7 +804,9 @@ mod tests {
     fn every_id_the_code_names_has_english_text() {
         let sources = [
             include_str!("args.rs"),
+            include_str!("catalog.rs"),
             include_str!("lib.rs"),
+            include_str!("inspect.rs"),
             include_str!("lsp.rs"),
             include_str!("output.rs"),
             include_str!("rules.rs"),
@@ -709,17 +818,20 @@ mod tests {
             include_str!("schema/select.rs"),
         ];
         let namespaces = [
+            "catalog.",
             "config.",
             "defaults.",
             "error.",
             "explain",
             "fmt.",
             "hint.",
+            "inspect.",
             "list.",
             "lsp.",
             "output.",
             "read.",
             "related.",
+            "remote.",
             "schema.",
             "summary.",
         ];

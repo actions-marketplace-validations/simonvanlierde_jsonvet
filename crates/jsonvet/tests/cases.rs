@@ -287,6 +287,164 @@ fn noncharacters_are_found_after_long_plain_runs() {
     assert_eq!(offsets, [44, 67]);
 }
 
+/// The string scan skips non-ASCII bytes below 0xEF without decoding them, so every
+/// noncharacter (each plane's two, and U+FDD0 to U+FDEF) and its neighbours on each lead byte
+/// must still be found at every position: in the 16-byte head, in a block, and after it.
+#[test]
+fn every_noncharacter_is_found_at_every_position() {
+    let noncharacters = (0xFDD0..=0xFDEF)
+        .chain((0..=0x10).flat_map(|plane| [plane << 16 | 0xFFFE, plane << 16 | 0xFFFF]));
+    let neighbours = [
+        0x7F,
+        0xE9,
+        0x7FF,
+        0x800,
+        0x4E2D,
+        0xEFFF,
+        0xF000,
+        0xFDCF,
+        0xFDF0,
+        0xFFFD,
+        0x1_0000,
+        0x1_FFFD,
+        0x3_FFFF - 2,
+        0x10_FFFD,
+    ];
+    let config = Config::new(Dialect::IJson);
+    let message = |c: char| {
+        check(&format!("[\"{c}\"]"), &config)
+            .problems()
+            .first()
+            .map(ToString::to_string)
+    };
+    for code_point in noncharacters.chain(neighbours) {
+        let c = char::from_u32(code_point).expect("a scalar value");
+        let want = message(c);
+        assert_eq!(
+            want.is_some(),
+            (0xFDD0..=0xFDEF).contains(&code_point) || code_point & 0xFFFE == 0xFFFE,
+            "U+{code_point:04X}"
+        );
+        for pad in ["a", "é", "中", "\u{EFFF}"] {
+            for before in 0..=40 {
+                let lead = pad.repeat(before);
+                let text = format!("[\"{lead}{c}{}\"]", pad.repeat(20));
+                let found: Vec<(usize, String)> = check(&text, &config)
+                    .problems()
+                    .iter()
+                    .map(|p| (p.offset(), p.to_string()))
+                    .collect();
+                let expected: Vec<(usize, String)> =
+                    want.iter().map(|m| (2 + lead.len(), m.clone())).collect();
+                assert_eq!(found, expected, "U+{code_point:04X} after {before} {pad:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn json5_identity_escapes_report_noncharacters() {
+    use jsonvet::{Rule, Severity};
+
+    for ordinary in ["é".to_owned(), "漢".repeat(64)] {
+        let text = format!("{{'{ordinary}\\\u{fdd0}': \"\\é{ordinary}\\\u{10ffff}\"}}");
+        let default = Config::new(Dialect::Json5);
+        assert_eq!(check(&text, &default).problems(), []);
+
+        let config = default.rule(Rule::InvalidCodePoint, Severity::Error);
+        let report = check(&text, &config);
+        let problems: Vec<_> = report
+            .problems()
+            .iter()
+            .map(|p| (p.rule(), &text[p.offset()..p.end()]))
+            .collect();
+        assert_eq!(
+            problems,
+            [
+                (Rule::InvalidCodePoint, "\\\u{fdd0}"),
+                (Rule::InvalidCodePoint, "\\\u{10ffff}"),
+            ]
+        );
+    }
+}
+
+/// The scanner searches ahead for raw noncharacters in dense non-ASCII text, and strings skip
+/// non-ASCII bytes when none is left. Every noncharacter, and characters that
+/// share their last bytes, must still be reported as a decoder that reads every character would:
+/// in keys and values, after other non-ASCII text, far past the first non-ASCII byte, and at each
+/// offset in and across the search's 256-byte blocks.
+#[test]
+fn noncharacters_are_found_wherever_the_first_non_ascii_byte_is() {
+    use jsonvet::{Rule, Severity};
+    let noncharacters = (0xFDD0..=0xFDEF)
+        .chain((0..=0x10).flat_map(|plane| [plane << 16 | 0xFFFE, plane << 16 | 0xFFFF]));
+    // Characters that end in the same byte pairs, and ones next to the noncharacters.
+    let neighbours = [
+        0x1FFE, 0x1FFF, 0xFDC0, 0xFDCF, 0xFDF0, 0xFFFD, 0x1_FFFD, 0x10_FFFD,
+    ];
+    let configs = [
+        Config::new(Dialect::IJson),
+        Config::new(Dialect::Json).rule(Rule::InvalidCodePoint, Severity::Error),
+        Config::new(Dialect::Json5).rule(Rule::InvalidCodePoint, Severity::Error),
+        Config::new(Dialect::JsonLines).rule(Rule::InvalidCodePoint, Severity::Error),
+    ];
+    // Decodes every character: each noncharacter in the text is one problem.
+    let reference = |text: &str| -> Vec<(usize, String)> {
+        text.char_indices()
+            .map(|(at, c)| (at, u32::from(c)))
+            .filter(|&(_, cp)| (0xFDD0..=0xFDEF).contains(&cp) || cp & 0xFFFE == 0xFFFE)
+            .map(|(at, cp)| (at, format!("noncharacter U+{cp:04X}")))
+            .collect()
+    };
+    let filler = "x".repeat(300);
+    let far = format!("\"{filler}\",");
+    let digits = "1".repeat(300);
+    for config in &configs {
+        for code_point in noncharacters.clone().chain(neighbours) {
+            let c = char::from_u32(code_point).expect("a scalar value");
+            for before in 0..=260 {
+                let run = "a".repeat(before);
+                // The first non-ASCII byte in an earlier string, the noncharacter far after it at
+                // each offset in a block, and only digits after it: bytes that, ORed with the
+                // noncharacter's last two, stay below a lead byte.
+                let mut texts = vec![format!("[\"😀\", {far} {far} \"{run}{c}\", \"{digits}\"]")];
+                if before <= 70 {
+                    texts.extend([
+                        // The noncharacter is the first byte past ASCII.
+                        format!("[\"{run}{c}é\"]"),
+                        // Earlier and later non-ASCII text in the same string, in a value and a key.
+                        format!("[\"é{run}{c}中😀\"]"),
+                        format!("{{\"中{run}{c}😀\": \"é\"}}"),
+                        format!("{{\"k😀\": \"{run}{c}é\", \"{c}\": 1}}"),
+                        // The first non-ASCII byte in an earlier string, and non-ASCII text after.
+                        format!("[\"😀{run}\", {far} {far} \"{run}{c}\", {far} \"中\"]"),
+                        // Two- and three-byte characters before it shift it inside the blocks.
+                        format!("[\"{}{c}{run}{c}\"]", "é".repeat(before)),
+                        format!("[\"{}\", \"{run}{c}\"]", "中".repeat(before)),
+                    ]);
+                }
+                if config.dialect() == Dialect::JsonLines {
+                    // The first non-ASCII byte in an earlier record.
+                    texts.push(format!(
+                        "[\"😀{run}\"]\n\"{filler}\"\n[\"{run}{c}\", \"中\"]"
+                    ));
+                    for text in &mut texts {
+                        text.push('\n');
+                    }
+                }
+                for text in texts {
+                    let found: Vec<(usize, String)> = check(&text, config)
+                        .problems()
+                        .iter()
+                        .map(|p| (p.offset(), p.to_string()))
+                        .collect();
+                    assert_eq!(found, reference(&text), "{:?} {text:?}", config.dialect());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn hex_numbers_overflow_exactly_where_a_double_does() {
     use jsonvet::{Rule, Severity};
@@ -335,6 +493,25 @@ fn decimal_numbers_overflow_exactly_where_a_double_does() {
     assert_eq!(message("999999999999999".to_owned()), None);
     assert_eq!(message("1.5e308".to_owned()), None);
     assert_eq!(message("1.8e308".to_owned()), overflow);
+    // With an exponent: the largest double and the first text past its rounding edge.
+    assert_eq!(message("1.7976931348623157e308".to_owned()), None);
+    assert_eq!(message("-1.7976931348623158e308".to_owned()), None);
+    assert_eq!(message("1.7976931348623159e308".to_owned()), overflow);
+    assert_eq!(message("179769313486231570000e288".to_owned()), None);
+    // The mantissa's integer digits count with the exponent; a fraction's leading zeros do not.
+    assert_eq!(message("100000e305".to_owned()), overflow);
+    assert_eq!(message("0.00001e313".to_owned()), None);
+    assert_eq!(message("0.00002e313".to_owned()), overflow);
+    assert_eq!(message(format!("{}e-1", "9".repeat(310))), overflow);
+    assert_eq!(message(format!("{}e-2", "9".repeat(310))), None);
+    assert_eq!(message(format!("0.{}1e309", "0".repeat(400))), None);
+    assert_eq!(message("1e-400".to_owned()), None);
+    // Exponents past any integer type, on mantissas that are zero or tiny.
+    assert_eq!(message("0e99999999999".to_owned()), None);
+    assert_eq!(message("0.0000001e99999999999".to_owned()), overflow);
+    assert_eq!(message("1e-99999999999".to_owned()), None);
+    assert_eq!(message("1E+0000000000000000000000308".to_owned()), None);
+    assert_eq!(message("1E+0000000000000000000000309".to_owned()), overflow);
 }
 
 #[test]
@@ -444,7 +621,7 @@ fn related_offsets_say_what_they_point_at() {
     );
     assert_eq!(related(Dialect::Json, "[1 2]"), None);
     let report = check(r#"{"x": 0, "a": 1, "a": 2}"#, &Config::new(Dialect::Json));
-    #[expect(deprecated, reason = "kept working until 4.0")]
+    #[expect(deprecated, reason = "exercise the deprecated compatibility accessor")]
     let offset = report.problems()[0].related_offset();
     assert_eq!(offset, Some(9));
 }

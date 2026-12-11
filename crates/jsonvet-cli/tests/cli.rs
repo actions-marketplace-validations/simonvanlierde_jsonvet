@@ -8,27 +8,10 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A fresh directory for one test, inside the target directory so it is never in a repo the
-/// config search could reach.
-fn workdir(files: &[(&str, &str)]) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "cli-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    for (name, text) in files {
-        let path = dir.join(name);
-        fs::create_dir_all(path.parent().expect("a parent")).expect("create dirs");
-        fs::write(path, text).expect("write file");
-    }
-    fs::create_dir_all(dir.join(".git")).expect("mark the repository root");
-    dir
-}
+mod common;
+
+use common::{clean_command as command, workdir};
 
 /// Fail if a run that started at `start` took 10 s or more. This only guards against a hang,
 /// with room for a debug build on a slow runner; tests/scaling.rs checks how fast runs are.
@@ -100,28 +83,33 @@ fn runtime_notes_follow_report_destination_and_format() {
     }
 }
 
-/// A command for `bin` without the caller's `NO_COLOR`, `FORCE_COLOR`, `GITHUB_ACTIONS` and
-/// locale, which change how its output looks and what language it is in. A test that wants one
-/// sets it again.
-fn command(bin: &str) -> Command {
-    let mut command = Command::new(bin);
-    for var in [
-        "NO_COLOR",
-        "FORCE_COLOR",
-        "GITHUB_ACTIONS",
-        "LC_ALL",
-        "LC_MESSAGES",
-        "LANG",
-    ] {
-        command.env_remove(var);
-    }
-    command
-}
-
 /// Run jsonvet in `dir`; return its exit code and standard output.
 fn jsonvet(dir: &Path, args: &[&str]) -> (i32, String) {
     let (code, out, _) = jsonvet_stderr(dir, args);
     (code, out)
+}
+
+// README.md, Quick start: check the JSON-like files under this directory.
+#[test]
+fn documented_default_check() {
+    let file = "records.jsonl";
+    for (input, expected) in [
+        ("[1]\n", (0, "", "")),
+        (
+            "[1,]\n",
+            (
+                1,
+                "./records.jsonl:1:4: error[syntax] trailing comma before `]` is not allowed in jsonl\n",
+                "",
+            ),
+        ),
+    ] {
+        let dir = workdir(&[(file, input)]);
+        let (code, out, err) = jsonvet_stderr(&dir, &["."]);
+        let out = out.replace(std::path::MAIN_SEPARATOR, "/");
+        assert_eq!((code, out.as_str(), err.as_str()), expected);
+        assert_eq!(common::read(&dir, file), input);
+    }
 }
 
 #[test]
@@ -346,8 +334,8 @@ fn help_into_a_closed_pipe_succeeds() {
 }
 
 #[test]
-fn help_version_and_the_check_json5_name() {
-    let dir = workdir(&[("dup.json", "{\"a\":1,\"a\":2}"), ("sub.json", "{}")]);
+fn help_and_version() {
+    let dir = workdir(&[]);
     let run = |args: &[&str]| jsonvet(&dir, args);
     let version = format!("jsonvet {}\n", env!("CARGO_PKG_VERSION"));
     assert_eq!(run(&["-V"]), (0, version.clone()));
@@ -356,19 +344,16 @@ fn help_version_and_the_check_json5_name() {
         let (code, out) = run(&[flag]);
         assert_eq!(code, 0);
         assert!(out.starts_with("Check JSON, I-JSON,"), "{flag}");
-        // The help names every place a schema can come from.
-        assert!(
-            out.contains("schemas setting") && out.contains("local $schema"),
-            "{flag}"
-        );
+        assert!(!out.contains("--strict"), "{flag}");
+        for text in [
+            "schemas setting",
+            "local $schema or $schema URL",
+            "Skip project and personal settings, including remote-schemas.",
+            "Does not disable --schema-catalog.",
+        ] {
+            assert!(out.contains(text), "{flag}: {text}");
+        }
     }
-    let out = command(env!("CARGO_BIN_EXE_check-json5"))
-        .arg("dup.json")
-        .current_dir(&dir)
-        .output()
-        .expect("run check-json5");
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), run(&["dup.json"]).1);
     fs::create_dir(dir.join("folder.json")).expect("create a folder");
     assert_eq!(
         run(&["folder.json"]),
@@ -387,7 +372,7 @@ fn only_regular_files_are_read() {
     let dir = workdir(&[("real.json", "[1,")]);
     symlink("/dev/zero", dir.join("zero.json")).expect("symlink");
     symlink("real.json", dir.join("link.json")).expect("symlink");
-    let fifo = Command::new("mkfifo")
+    let fifo = std::process::Command::new("mkfifo")
         .arg(dir.join("fifo.json"))
         .status()
         .expect("run mkfifo");
@@ -417,7 +402,7 @@ fn only_regular_files_are_read() {
 }
 
 #[test]
-fn strict_globs_keep_their_1x_meaning() {
+fn dialect_globs_can_restore_automatic_detection() {
     let dir = workdir(&[
         ("package.json", "{// c\n}"),
         ("a/package.json", "{// c\n}"),
@@ -427,12 +412,12 @@ fn strict_globs_keep_their_1x_meaning() {
     let (code, out) = jsonvet(
         &dir,
         &[
-            "--strict",
-            "*.json",
-            "--strict",
-            "!tsconfig*.json",
-            "--strict",
-            "!.vscode/*",
+            "--dialect",
+            "json:*.json",
+            "--dialect",
+            "auto:tsconfig*.json",
+            "--dialect",
+            "auto:.vscode/*",
             "package.json",
             "a/package.json",
             "tsconfig.json",
@@ -452,12 +437,16 @@ fn strict_globs_keep_their_1x_meaning() {
 fn an_unknown_option_is_a_usage_error_unless_it_is_a_file() {
     let dir = workdir(&[("bad.json", "[1,"), ("--x.json", "[1,")]);
     let run = |args: &[&str]| jsonvet_stderr(&dir, args);
-    let (code, out, err) = run(&["--strcit", "*.json", "bad.json"]);
+    let (code, out, err) = run(&["--strict", "*.json", "bad.json"]);
     assert_eq!((code, out.as_str()), (2, ""));
     assert!(
-        err.starts_with("jsonvet: unknown option `--strcit`\n"),
+        err.starts_with("jsonvet: unknown option `--strict`\n"),
         "{err}"
     );
+    let (code, out, err) = run(&["--strict", "--format", "json"]);
+    assert_eq!((code, err.as_str()), (2, ""));
+    let report: serde_json::Value = serde_json::from_str(&out).expect("JSON usage error");
+    assert_eq!(report["errors"][0]["message"], "unknown option `--strict`");
     let found = "--x.json:1:4: error[syntax] unclosed `[`: expected a value, found the end of the file (opened at 1:1)\n";
     assert_eq!(run(&["--x.json"]), (1, found.to_owned(), String::new()));
     assert_eq!(
@@ -615,7 +604,7 @@ fn a_bad_per_file_rules_entry_is_a_config_error() {
         ),
         (
             "per-file-severity.toml",
-            "per-file-rules = [{ files = \"*.json\", syntax = \"of\" }]\n",
+            "per-file-rules = [{ files = \"*.json\", duplicate-key = \"of\" }]\n",
         ),
         (
             "per-file-files.toml",
@@ -632,7 +621,7 @@ fn a_bad_per_file_rules_entry_is_a_config_error() {
         ("per-file-entry.toml", "per-file-rules = [1]\n"),
         ("per-file-glob.toml", "per-file-rules = [{ files = 1 }]\n"),
         // The top-level table names itself the same way.
-        ("rule-level.toml", "rules = { syntax = 1 }\n"),
+        ("rule-level.toml", "rules = { duplicate-key = 1 }\n"),
         ("d.json", "{}"),
     ]);
     for (config, message) in [
@@ -647,7 +636,7 @@ fn a_bad_per_file_rules_entry_is_a_config_error() {
              missing-final-newline, mixed-line-endings, unused-suppression",
         ),
         (
-            "per-file-severity.toml:1:48",
+            "per-file-severity.toml:1:55",
             "unknown severity `of` (did you mean `off`?); expected error, warning or ignore",
         ),
         (
@@ -663,7 +652,10 @@ fn a_bad_per_file_rules_entry_is_a_config_error() {
             "per-file-level.toml:3:17",
             "`per-file-rules.duplicate-key` must be a string",
         ),
-        ("rule-level.toml:1:20", "`rules.syntax` must be a string"),
+        (
+            "rule-level.toml:1:27",
+            "`rules.duplicate-key` must be a string",
+        ),
         (
             "per-file-glob.toml:1:29",
             "each `per-file-rules` entry needs a `files` string",
@@ -834,7 +826,7 @@ fn pyproject_tool_table_and_bad_configs() {
         ("forged.toml", "\"\\n::error::x\" = \"error\"\n"),
         ("typo.toml", "[rules]\nduplicate-keys = \"error\"\n"),
         ("key.toml", "# x\n  rule = {}\n"),
-        ("severity.toml", "[rules]\nsyntax = \"eror\"\n"),
+        ("severity.toml", "[rules]\nduplicate-key = \"eror\"\n"),
         (
             "dialect.toml",
             "[[dialects]]\nfiles = \"*.json\"\ndialect = \"jsno\"\n",
@@ -866,7 +858,7 @@ fn pyproject_tool_table_and_bad_configs() {
             "unknown key `rule` (did you mean `rules`?); expected rules, per-file-rules, per-file-format, dialects, exclude, schemas or format",
         ),
         (
-            "severity.toml:2:10",
+            "severity.toml:2:17",
             "unknown severity `eror` (did you mean `error`?); expected error, warning or ignore",
         ),
         (
@@ -1001,6 +993,38 @@ fn color_forced_off_a_terminal_keeps_one_line_per_problem() {
     assert_eq!(run(&[], &[("FORCE_COLOR", "1"), ("NO_COLOR", "")]), colored);
     assert_eq!(run(&["--color", "never"], &[("FORCE_COLOR", "1")]), plain);
     assert_eq!(run(&["--color", "always"], &[("NO_COLOR", "1")]), colored);
+    // CLICOLOR_FORCE is FORCE_COLOR's twin; CLICOLOR=0 and TERM=dumb only turn auto off.
+    assert_eq!(run(&[], &[("CLICOLOR_FORCE", "1")]), colored);
+    assert_eq!(run(&[], &[("CLICOLOR_FORCE", "0")]), plain);
+    assert_eq!(run(&[], &[("CLICOLOR_FORCE", "")]), plain);
+    assert_eq!(run(&[], &[("CLICOLOR", "0")]), plain);
+    assert_eq!(run(&[], &[("TERM", "dumb")]), plain);
+    assert_eq!(
+        run(&[], &[("CLICOLOR_FORCE", "1"), ("CLICOLOR", "0")]),
+        colored
+    );
+    assert_eq!(
+        run(&[], &[("CLICOLOR_FORCE", "1"), ("TERM", "dumb")]),
+        colored
+    );
+    assert_eq!(
+        run(&[], &[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")]),
+        plain
+    );
+    assert_eq!(
+        run(&[], &[("CLICOLOR_FORCE", "1"), ("FORCE_COLOR", "0")]),
+        plain
+    );
+    assert_eq!(
+        run(&[], &[("CLICOLOR_FORCE", "0"), ("FORCE_COLOR", "1")]),
+        colored
+    );
+    assert_eq!(run(&["--color", "always"], &[("CLICOLOR", "0")]), colored);
+    assert_eq!(run(&["--color", "always"], &[("TERM", "dumb")]), colored);
+    assert_eq!(
+        run(&["--color", "never"], &[("CLICOLOR_FORCE", "1")]),
+        plain
+    );
 
     // SARIF and JSON stay as they are.
     for format in ["sarif", "json"] {
@@ -1097,6 +1121,34 @@ fn sarif_columns_count_code_points() {
     );
 }
 
+#[test]
+fn recovered_syntax_preserves_the_first_machine_diagnostic_and_exit_code() {
+    let dir = workdir(&[]);
+    for (format, list, rule) in [
+        ("json", "/diagnostics", "rule"),
+        ("sarif", "/runs/0/results", "ruleId"),
+    ] {
+        let run = |input| {
+            let args = ["--format", format, "--stdin-filename", "a.json", "-"];
+            let (code, out, err) = jsonvet_stdin(&dir, &args, input);
+            assert_eq!((code, err.as_str()), (1, ""), "{format}");
+            let report: serde_json::Value = serde_json::from_str(&out).expect("JSON output");
+            report
+                .pointer(list)
+                .and_then(serde_json::Value::as_array)
+                .expect("diagnostics")
+                .clone()
+        };
+
+        let first = run(r#"["😀", ?, 7, 0]"#);
+        let full = run(r#"["😀", ?, 7, ?]"#);
+        assert_eq!(first.len(), 1, "{format}: {first:?}");
+        assert_eq!(full.len(), 2, "{format}: {full:?}");
+        assert_eq!(full[0], first[0], "{format}");
+        assert_eq!(full[1][rule], "syntax", "{format}");
+    }
+}
+
 /// `--format json` holds every problem, schema errors and unreadable files included, one
 /// diagnostic per line, in the order text output prints them, with its exit codes.
 #[test]
@@ -1123,11 +1175,11 @@ fn json_holds_every_problem_and_keeps_the_exit_codes() {
     // JSON replaces the workflow annotations, even in GitHub Actions, and adds no summary.
     let (code, out, err) = run_jsonvet(&dir, &args, true);
     assert_eq!((code, err.as_str()), (1, ""));
-    let expected = r#"{"schema_version":1,"diagnostics":[
+    let expected = r#"{"schema_version":2,"diagnostics":[
 {"file":"bad.json","rule":"syntax","url":"https://simonvanlierde.com/jsonvet/docs/usage.html#syntax","severity":"error","message":"unclosed `[`: expected a value, found the end of the file (opened at 1:1)","line":1,"column":4,"offset":3,"related":[{"message":"opened here","line":1,"column":1,"offset":0}]},
 {"file":"dup.json","rule":"duplicate-key","url":"https://simonvanlierde.com/jsonvet/docs/usage.html#duplicate-key","severity":"error","message":"duplicate key $.a (first at 2:3)","line":3,"column":3,"offset":14,"related":[{"message":"first copy","line":2,"column":3,"offset":4}]},
 {"file":"bom.json","rule":"byte-order-mark","url":"https://simonvanlierde.com/jsonvet/docs/usage.html#byte-order-mark","severity":"warning","message":"byte order mark at the start of the file","line":1,"column":1,"offset":0,"related":[]},
-{"file":"arr.json","rule":"schema","url":"https://simonvanlierde.com/jsonvet/docs/usage.html#schema","severity":"error","message":"[] is not of type \"object\" (at $)","line":1,"column":1,"offset":0,"related":[]},
+{"file":"arr.json","rule":"schema","url":"https://simonvanlierde.com/jsonvet/docs/usage.html#schema","severity":"error","message":"[] is not of type \"object\" (at $)","line":1,"column":1,"offset":0,"related":[],"path":"$"},
 {"file":"gone.json","rule":"unreadable","url":"https://simonvanlierde.com/jsonvet/docs/usage.html#unreadable","severity":"error","message":"no such file","line":null,"column":null,"offset":null,"related":[]}
 ]}
 "#;
@@ -1151,11 +1203,135 @@ fn json_holds_every_problem_and_keeps_the_exit_codes() {
             jsonvet_stderr(&dir, args),
             (
                 0,
-                "{\"schema_version\":1,\"diagnostics\":[\n]}\n".to_owned(),
+                "{\"schema_version\":2,\"diagnostics\":[\n]}\n".to_owned(),
                 String::new()
             )
         );
     }
+}
+
+/// `--format jsonl` gives each problem the JSON diagnostic's fields, a record for each file, the
+/// clean ones included, and a last summary with the exit code, each line JSON that the published
+/// schema accepts. A usage error is a summary record.
+#[test]
+fn json_lines_stream_records_and_end_with_a_summary() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/json-output.schema.json");
+    let mut schema: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(path).expect("the schema file")).expect("JSON");
+    schema["$ref"] = "#/$defs/record".into();
+    schema
+        .as_object_mut()
+        .expect("an object")
+        .remove("required");
+    let validator = jsonschema::validator_for(&schema).expect("a valid schema");
+    let parse = |out: &str| -> Vec<serde_json::Value> {
+        assert!(out.ends_with('\n'), "{out}");
+        out.lines()
+            .map(|line| {
+                let record = serde_json::from_str(line).expect("one JSON object per line");
+                assert!(validator.is_valid(&record), "{line}");
+                record
+            })
+            .collect()
+    };
+    let dir = workdir(&[
+        ("dup.json", "{\n  \"a\": 1,\n  \"a\": 2\n}"),
+        ("ok.json", "{}"),
+        ("bom.json", "\u{FEFF}{}"),
+    ]);
+    let files = [
+        "--dialect=json:*",
+        "dup.json",
+        "ok.json",
+        "gone.json",
+        "bom.json",
+    ];
+    let (code, out, err) = jsonvet_stderr(&dir, &[&["--format", "jsonl"][..], &files].concat());
+    assert_eq!((code, err.as_str()), (1, ""));
+    let records = parse(&out);
+    let kinds: Vec<_> = records
+        .iter()
+        .map(|r| (r["type"].as_str(), r["file"].as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (Some("diagnostic"), Some("dup.json")),
+            (Some("file"), Some("dup.json")),
+            (Some("file"), Some("ok.json")),
+            (Some("diagnostic"), Some("gone.json")),
+            (Some("file"), Some("gone.json")),
+            (Some("diagnostic"), Some("bom.json")),
+            (Some("file"), Some("bom.json")),
+            (Some("summary"), None),
+        ]
+    );
+    assert!(records.iter().all(|r| r["schema_version"] == 2));
+    // The diagnostics are the JSON report's, with `type` and `schema_version` in front.
+    let (_, json, _) = jsonvet_stderr(&dir, &[&["--format", "json"][..], &files].concat());
+    let json: serde_json::Value = serde_json::from_str(&json).expect("JSON output");
+    let mut diagnostics: Vec<_> = records
+        .iter()
+        .filter(|r| r["type"] == "diagnostic")
+        .cloned()
+        .collect();
+    for d in &mut diagnostics {
+        let d = d.as_object_mut().expect("an object");
+        d.remove("type");
+        d.remove("schema_version");
+    }
+    assert_eq!(serde_json::Value::from(diagnostics), json["diagnostics"]);
+    assert_eq!(records[2]["error_count"], 0);
+    assert_eq!(records[4]["error_count"], 1);
+    assert_eq!(records[6]["warning_count"], 1);
+    assert_eq!(
+        records[7],
+        serde_json::json!({"type":"summary","schema_version":2,"files":4,"files_with_problems":3,
+            "error_count":2,"warning_count":1,"exit_code":1})
+    );
+    // The summary's exit code is the process's, with --max-warnings too.
+    for (args, want) in [
+        (&["--dialect=json:*", "bom.json"][..], 0),
+        (&["--dialect=json:*", "--max-warnings=0", "bom.json"], 1),
+        (&["ok.json"], 0),
+    ] {
+        let (code, out, _) = jsonvet_stderr(&dir, &[&["--format=jsonl"][..], args].concat());
+        assert_eq!(code, want, "{args:?}");
+        let last = parse(&out).pop().expect("a summary");
+        assert_eq!(last["exit_code"], want, "{args:?}");
+    }
+    // A usage error or a bad schema is a summary record with `errors` and exit code 2.
+    for args in [
+        &["--format", "jsonl", "--frmat"][..],
+        &["--format=jsonl", "--schema", "gone.json", "ok.json"],
+    ] {
+        let (code, out, err) = jsonvet_stderr(&dir, args);
+        assert_eq!((code, err.as_str()), (2, ""), "{args:?}");
+        let records = parse(&out);
+        assert_eq!(records.len(), 1, "{out}");
+        assert_eq!(records[0]["exit_code"], 2);
+        assert!(records[0]["errors"][0]["help"].is_string(), "{out}");
+        assert!(records[0].get("files").is_none(), "{out}");
+    }
+}
+
+/// A runtime note, here a local `$schema` that is missing, is in the JSON Lines summary's `notes`.
+#[test]
+fn a_json_lines_summary_carries_the_notes() {
+    let dir = workdir(&[("noted.json", "{\"$schema\":\"missing.json\"}")]);
+    let (code, out, _) = jsonvet_stderr(&dir, &["--format=jsonl", "noted.json"]);
+    assert_eq!(code, 0, "{out}");
+    let summary: serde_json::Value =
+        serde_json::from_str(out.lines().last().expect("a summary")).expect("JSON");
+    assert_eq!(summary["type"], "summary", "{out}");
+    let notes = summary["notes"].as_array().expect("notes");
+    assert_eq!(notes.len(), 1, "{out}");
+    assert!(
+        notes[0]
+            .as_str()
+            .is_some_and(|n| n.contains("missing.json")),
+        "{out}"
+    );
 }
 
 /// A file name or message in JSON is a valid JSON string whatever it holds, escaped as SARIF
@@ -1169,7 +1345,7 @@ fn json_strings_stay_valid_whatever_the_names_hold() {
     let (code, out, _) = jsonvet_stdin(&dir, &args, &format!("{{\"{key}\":1,\"{key}\":2}}"));
     assert_eq!(code, 1);
     assert!(out.starts_with(
-        "{\"schema_version\":1,\"diagnostics\":[\n{\"file\":\"q\\\"b\\\\s\\u000a::error::\\u001b[2J\\u202e##\\u005bx.json\""
+        "{\"schema_version\":2,\"diagnostics\":[\n{\"file\":\"q\\\"b\\\\s\\u000a::error::\\u001b[2J\\u202e##\\u005bx.json\""
     ), "{out}");
     assert!(
         out.lines()
@@ -1239,6 +1415,348 @@ fn the_last_matching_dialect_wins_and_auto_means_the_extension() {
     let args = ["--dialect", "json", "--dialect", "auto", "c.jsonc"];
     assert_eq!(run(&args), (0, String::new()));
     assert_eq!(run(&["--dialect", "json", "c.jsonc"]).0, 1);
+}
+
+#[test]
+fn jsonc_modelines_only_apply_to_automatic_json_dialect_selection() {
+    let dir = workdir(&[
+        ("short.json", "// -*- jsonc -*-\n{a: 1}"),
+        ("long.json", "\u{feff}  // -*- mode: jsonc -*- \t\r{a: 1}"),
+        ("other.json5", "// -*- jsonc -*-\n{a: 1}"),
+        ("later.json", "\n// -*- jsonc -*-\n{a: 1}"),
+        ("suffix.json", "// -*- jsonc -*- example\n{a: 1}"),
+        (
+            "jsonvet.toml",
+            r#"dialects = [{ files = "short.json", dialect = "auto" }]"#,
+        ),
+    ]);
+    for name in ["short.json", "long.json"] {
+        let (code, output) = jsonvet(&dir, &[name]);
+        assert_eq!(code, 1, "{name}: {output}");
+        assert!(
+            output.contains("unquoted keys are not allowed in jsonc"),
+            "{output}"
+        );
+        assert_eq!(jsonvet(&dir, &["--dialect", "json5", name]).0, 0);
+        assert_eq!(
+            jsonvet(&dir, &["--dialect", "json5", "--dialect", "auto", name]).0,
+            1
+        );
+    }
+    for name in ["other.json5", "later.json", "suffix.json"] {
+        assert_eq!(jsonvet(&dir, &[name]).0, 0, "{name}");
+    }
+    assert_eq!(
+        jsonvet_stdin(
+            &dir,
+            &["--stdin-filename", "stdin.json"],
+            "// -*- jsonc -*-\r\n{a: 1}"
+        )
+        .0,
+        1
+    );
+}
+
+#[test]
+fn jsonc_modelines_apply_to_fixes_and_formatting() {
+    let input = "// -*- mode: jsonc -*-\n[1,]\n";
+    let dir = workdir(&[("config.json", input)]);
+    assert_eq!(jsonvet(&dir, &["fmt", "config.json"]).0, 1);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.json")).expect("input"),
+        input
+    );
+    assert_eq!(jsonvet(&dir, &["--fix", "config.json"]).0, 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.json")).expect("fixed file"),
+        "// -*- mode: jsonc -*-\n[1]\n"
+    );
+    assert_eq!(jsonvet(&dir, &["fmt", "--check", "config.json"]).0, 0);
+}
+
+#[test]
+fn formatting_does_not_move_a_later_modeline_to_the_first_line() {
+    let modeline = "\u{feff}\r\n// -*- jsonc -*-\r\n{a:1}\r\n";
+    let dir = workdir(&[("config.json", modeline), ("config.json5", modeline)]);
+    assert_eq!(jsonvet(&dir, &["fmt", "config.json", "config.json5"]).0, 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.json")).expect("formatted file"),
+        "\u{feff}\r\n// -*- jsonc -*-\r\n{ a: 1 }\r\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.json5")).expect("formatted file"),
+        "\u{feff}// -*- jsonc -*-\r\n{ a: 1 }\r\n"
+    );
+    assert_eq!(jsonvet(&dir, &["fmt", "--check", "config.json"]).0, 0);
+    assert_eq!(jsonvet(&dir, &["config.json"]).0, 0);
+}
+
+#[test]
+fn jsonc_modelines_apply_when_reading_schema_files() {
+    let dir = workdir(&[
+        ("schema.json", "// -*- jsonc -*-\n{type: \"integer\"}\n"),
+        ("config.json", "1"),
+    ]);
+    assert_eq!(
+        jsonvet(&dir, &["--schema", "schema.json", "config.json"]).0,
+        2
+    );
+    assert_eq!(
+        jsonvet(
+            &dir,
+            &[
+                "--dialect",
+                "json5",
+                "--schema",
+                "schema.json",
+                "config.json"
+            ]
+        )
+        .0,
+        0
+    );
+}
+
+#[test]
+fn gitlab_reports_checkout_paths_and_stable_fingerprints() {
+    let dir = workdir(&[("sub/a #1.json", "{a: 1, a: 2}\n")]);
+    let report = |cwd: &Path, file: &str| {
+        let (code, out, err) = jsonvet_stderr(cwd, &["--format", "gitlab", file]);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.is_empty(), "{err}");
+        assert!(out.starts_with('['));
+        serde_json::from_str::<serde_json::Value>(&out).expect("Code Quality JSON")
+    };
+    let first = report(&dir, "./sub/a #1.json");
+    assert_eq!(first.as_array().map(Vec::len), Some(1));
+    let entry = &first[0];
+    assert_eq!(entry["check_name"], "duplicate-key");
+    assert_eq!(entry["severity"], "major");
+    assert_eq!(entry["location"]["path"], "sub/a #1.json");
+    assert_eq!(entry["location"]["lines"]["begin"], 1);
+    assert!(
+        entry["description"]
+            .as_str()
+            .is_some_and(|s| s.contains("duplicate key"))
+    );
+    let fingerprint = entry["fingerprint"].as_str().expect("fingerprint");
+    assert_eq!(fingerprint, "252c5d06144eb416ffea9f48e94a7e2b");
+    assert_eq!(report(&dir.join("sub"), "a #1.json"), first);
+
+    let full = dir.join("sub/a #1.json");
+    fs::write(&full, "\n\n{a: 1, a: 2}\n").expect("file changed");
+    let mut second = report(&dir, &full.to_string_lossy());
+    assert_eq!(second[0]["location"]["lines"]["begin"], 3);
+    assert_eq!(second[0]["fingerprint"], fingerprint);
+    assert_ne!(second[0]["description"], entry["description"]);
+    second[0]["description"] = entry["description"].clone();
+    second[0]["location"]["lines"]["begin"] = serde_json::json!(1);
+    assert_eq!(first, second);
+}
+
+#[test]
+fn the_last_format_controls_malformed_gitlab_or_json_invocations() {
+    let dir = workdir(&[]);
+    let (code, out, err) = jsonvet_stderr(&dir, &["--format=json", "--format=gitlab", "--bad"]);
+    assert_eq!(code, 2);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("unknown option"), "{err}");
+
+    let (code, out, err) = jsonvet_stderr(&dir, &["--format=gitlab", "--format=json", "--bad"]);
+    assert_eq!(code, 2);
+    assert!(err.is_empty(), "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("JSON usage error");
+    assert_eq!(report["schema_version"], 2);
+}
+
+#[test]
+fn gitlab_separates_findings_usage_errors_and_fixed_standard_input() {
+    let dir = workdir(&[("good.json", "{}\n"), ("sub/placeholder", "")]);
+    assert_eq!(
+        jsonvet_stderr(&dir, &["--format=gitlab", "good.json"]),
+        (0, "[]\n".into(), String::new())
+    );
+    let (code, out, err) = jsonvet_stderr(
+        &dir,
+        &[
+            "--format",
+            "gitlab",
+            "--schema",
+            "missing.json",
+            "good.json",
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("missing.json"), "{err}");
+    let (code, out, err) = jsonvet_stdin(
+        &dir,
+        &[
+            "--format=gitlab",
+            "--fix",
+            "--stdin-filename",
+            "sub/data.jsonc",
+        ],
+        "// data\n[1,]\n",
+    );
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (0, "// data\n[1]\n", "[]\n")
+    );
+
+    let (code, out, err) = jsonvet_stdin(
+        &dir,
+        &[
+            "--format=gitlab",
+            "--fix",
+            "--stdin-filename",
+            "sub/data.json",
+        ],
+        "{a:1,a:2}\n",
+    );
+    assert_eq!(code, 1);
+    assert_eq!(out, "{a:1,a:2}\n");
+    let report: serde_json::Value =
+        serde_json::from_str(&err).expect("Code Quality JSON on stderr");
+    assert_eq!(report[0]["location"]["path"], "sub/data.json");
+    assert_eq!(report[0]["check_name"], "duplicate-key");
+}
+
+#[test]
+fn gitlab_keeps_repeat_findings_and_exits_on_too_many_warnings() {
+    let dir = workdir(&[("records.jsonl", "{\"a\":1,\"a\":2}\n{\"a\":1,\"a\":3}\n")]);
+    for (limit, exit_code) in [("2", 0), ("1", 1)] {
+        let args = [
+            "--format",
+            "gitlab",
+            "--warn",
+            "duplicate-key",
+            "--max-warnings",
+            limit,
+            "records.jsonl",
+            "missing.json",
+        ];
+        let (code, output, err) = jsonvet_stderr(&dir, &args[..args.len() - 1]);
+        assert_eq!(code, exit_code);
+        assert!(err.is_empty(), "{err}");
+        let report: serde_json::Value = serde_json::from_str(&output).expect("report");
+        assert_eq!(report.as_array().map(Vec::len), Some(2));
+        for (index, row) in report.as_array().expect("findings").iter().enumerate() {
+            assert_eq!(row["severity"], "minor");
+            assert_eq!(row["location"]["lines"]["begin"], index + 1);
+        }
+        assert_ne!(report[0]["fingerprint"], report[1]["fingerprint"]);
+        let (code, output, err) = jsonvet_stderr(&dir, &args);
+        assert_eq!(code, 1);
+        assert!(err.is_empty(), "{err}");
+        let report: serde_json::Value = serde_json::from_str(&output).expect("unreadable finding");
+        assert_eq!(report.as_array().map(Vec::len), Some(3));
+        assert_eq!(report[2]["check_name"], "unreadable");
+        assert_eq!(report[2]["location"]["lines"]["begin"], 1);
+    }
+}
+
+#[test]
+fn gitlab_refuses_a_path_outside_the_checkout_before_changing_files() {
+    let dir = workdir(&[("data.jsonc", "[1,]\n")]);
+    let (code, out, err) = jsonvet_stderr(
+        &dir,
+        &[
+            "--format",
+            "gitlab",
+            "--fix",
+            "data.jsonc",
+            "../outside.json",
+        ],
+    );
+    assert_eq!(code, 2);
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("inside the checkout: `../outside.json`"),
+        "{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("data.jsonc")).expect("file"),
+        "[1,]\n"
+    );
+}
+
+#[test]
+fn gitlab_refuses_unnamed_standard_input() {
+    let dir = workdir(&[]);
+    let (code, out, err) = jsonvet_stdin(&dir, &["--format=gitlab", "-"], "{a:1,a:2}\n");
+    assert_eq!(code, 2);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.contains("inside the checkout: `-`"), "{err}");
+}
+
+#[test]
+fn sarif_names_a_stdin_file_outside_the_working_directory_by_absolute_uri() {
+    let dir = workdir(&[]);
+    let args = ["--format=sarif", "--stdin-filename", "../x.json", "-"];
+    let (code, out, _) = jsonvet_stdin(&dir, &args, "{a:1,a:2}\n");
+    assert_eq!(code, 1);
+    let sarif: serde_json::Value = serde_json::from_str(&out).expect("SARIF");
+    let location =
+        &sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"];
+    let uri = location["uri"].as_str().expect("uri");
+    assert!(
+        uri.starts_with("file:///") && uri.ends_with("/x.json"),
+        "{uri}"
+    );
+    assert!(location.get("uriBaseId").is_none(), "{location}");
+}
+
+#[test]
+fn gitlab_gives_the_same_finding_on_disk_and_standard_input_the_same_fingerprint() {
+    let text = "{a:1,a:2}\n";
+    let dir = workdir(&[("data.json", text)]);
+    let (code, output, err) = jsonvet_stdin(
+        &dir,
+        &[
+            "--format=gitlab",
+            "--stdin-filename",
+            "data.json",
+            "-",
+            "data.json",
+        ],
+        text,
+    );
+    assert_eq!(code, 1);
+    assert!(err.is_empty(), "{err}");
+    let report: serde_json::Value = serde_json::from_str(&output).expect("report");
+    assert_eq!(report.as_array().map(Vec::len), Some(2));
+    assert_eq!(report[0], report[1]);
+}
+
+#[cfg(unix)]
+#[test]
+fn gitlab_resolves_parent_paths_on_disk_and_keeps_stdin_names() {
+    use std::os::unix::fs::symlink;
+
+    let input = "{a:1,a:2}\n";
+    let dir = workdir(&[
+        ("a.json", "{}\n"),
+        ("nested/a.json", input),
+        ("nested/sub/a.json", input),
+    ]);
+    symlink("nested/sub", dir.join("alias")).expect("directory alias");
+    let check = |name: &str| jsonvet_stderr(&dir, &["--format=gitlab", name]);
+    assert_eq!(check("alias/../a.json"), check("nested/a.json"));
+    assert_eq!(check("alias/../absent.json"), check("nested/absent.json"));
+    let (_, out, _) = check("alias/a.json");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("report");
+    assert_eq!(report[0]["location"]["path"], "alias/a.json");
+
+    let (code, out, err) = jsonvet_stdin(
+        &dir,
+        &["--format=gitlab", "--stdin-filename", "alias/../a.json"],
+        input,
+    );
+    assert_eq!(code, 1);
+    assert!(err.is_empty(), "{err}");
+    let report: serde_json::Value = serde_json::from_str(&out).expect("report");
+    assert_eq!(report[0]["location"]["path"], "a.json");
 }
 
 #[cfg(windows)]
@@ -1461,21 +1979,50 @@ fn list_rules_and_explain() {
     let (code, out) = jsonvet(&dir, &["--list-rules"]);
     assert_eq!(code, 0);
     assert!(
-        out.starts_with("syntax (error)\n    the first syntax error"),
+        out.starts_with("syntax (error)\n    up to 100 syntax errors"),
         "{out}"
     );
+    let (code, out) = jsonvet(&dir, &["--list-rules", "--format", "text"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("syntax (error)"), "{out}");
+    let rejected: [&[&str]; 4] = [
+        &["--format", "json", "--list-rules"],
+        &["--list-rules", "--format", "json"],
+        &["--explain=syntax", "--format=json"],
+        &["--format=sarif", "--explain=syntax"],
+    ];
+    for args in rejected {
+        let (code, out, err) = jsonvet_stderr(&dir, args);
+        // The usage error comes in the format asked for, so it may be on standard output.
+        assert_eq!(code, 2, "{args:?}");
+        assert!(
+            format!("{out}{err}").contains("print text only"),
+            "{args:?} {out} {err}"
+        );
+        assert!(!out.contains("syntax (error)"), "{args:?} {out}");
+    }
     let (code, out) = jsonvet(&dir, &["--explain", "duplicate-key"]);
     assert_eq!(code, 0);
     assert!(
         out.contains("Bad:  {\"port\": 80, \"port\": 8080}"),
         "{out}"
     );
-    let (code, out, err) = jsonvet_stderr(&dir, &["--explain=duplicat-key"]);
-    assert_eq!((code, out.as_str()), (2, ""));
-    assert!(
-        err.starts_with("jsonvet: unknown rule `duplicat-key` (did you mean `duplicate-key`?)"),
-        "{err}"
-    );
+    let (code, out) = jsonvet(&dir, &["--explain", "duplicate-key", "--list-rules"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("syntax (error)"), "{out}");
+    let unknown: [&[&str]; 3] = [
+        &["--explain=duplicat-key"],
+        &["--explain=duplicat-key", "--list-rules"],
+        &["--list-rules", "--explain=duplicat-key"],
+    ];
+    for args in unknown {
+        let (code, out, err) = jsonvet_stderr(&dir, args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        assert!(
+            err.starts_with("jsonvet: unknown rule `duplicat-key` (did you mean `duplicate-key`?)"),
+            "{args:?} {err}"
+        );
+    }
 }
 
 #[test]
@@ -1749,6 +2296,37 @@ l.jsonl:2:34: error[schema] Additional properties are not allowed ('x' was unexp
     }
 
     #[test]
+    fn require_schema_files_makes_a_missing_own_schema_an_error_at_its_value() {
+        let dir = workdir(&[
+            ("gone.json", "{\n  \"$schema\": \"missing.json\"\n}"),
+            ("ok.json", "{}"),
+        ]);
+        let (code, out, err) = jsonvet_stderr(&dir, &["gone.json", "ok.json"]);
+        assert_eq!((code, out.as_str()), (0, ""), "{err}");
+        assert!(err.contains("note:"), "{err}");
+        let (code, out, err) =
+            jsonvet_stderr(&dir, &["--require-schema-files", "gone.json", "ok.json"]);
+        assert_eq!(code, 1, "{err}");
+        assert_eq!(
+            out,
+            "gone.json:2:14: error[schema] the schema missing.json that `$schema` names does not exist\n"
+        );
+        assert_eq!(err, "");
+        let args = ["--require-schema-files", "--format", "jsonl", "gone.json"];
+        let (code, out, _) = jsonvet_stderr(&dir, &args);
+        assert_eq!(code, 1);
+        assert!(
+            out.contains("\"line\":2") && out.contains("\"column\":14"),
+            "{out}"
+        );
+        // A file with no `$schema` is not affected.
+        let (code, _, _) = jsonvet_stderr(&dir, &["--require-schema-files", "ok.json"]);
+        assert_eq!(code, 0);
+        let (code, _, err) = jsonvet_stderr(&dir, &["fmt", "--require-schema-files", "ok.json"]);
+        assert_eq!(code, 2, "{err}");
+    }
+
+    #[test]
     fn a_schema_that_cannot_be_used_is_reported_unless_a_file_names_a_missing_one() {
         let dir = workdir(&[
             ("gone.json", "{\"$schema\": \"missing.json\", \"a\": 1}"),
@@ -1797,6 +2375,24 @@ l.jsonl:2:34: error[schema] Additional properties are not allowed ('x' was unexp
             ),
             "{err}"
         );
+    }
+
+    #[test]
+    fn a_missing_schema_note_carries_no_stderr_label_in_json_or_sarif() {
+        let dir = workdir(&[("gone.json", "{\"$schema\": \"./nope.json\"}")]);
+        let (code, out, _) = jsonvet_stderr(&dir, &["--format", "json", "gone.json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(r#""notes":["the schema "#) && out.contains("nope.json that"),
+            "{out}"
+        );
+        let (code, out, _) = jsonvet_stderr(&dir, &["--format", "sarif", "gone.json"]);
+        assert_eq!(code, 0, "{out}");
+        assert!(
+            out.contains(r#""text":"the schema "#) && out.contains("nope.json that"),
+            "{out}"
+        );
+        assert!(!out.contains("note:"), "{out}");
     }
 
     /// Three schemas that each demand a different key, so an error names the schema used. A
@@ -1905,9 +2501,12 @@ l.jsonl:2:34: error[schema] Additional properties are not allowed ('x' was unexp
         let mut files = keyed_schemas();
         files.push(("f.json", r#"{"\u0024schema": "sc.json"}"#));
         files.push(("g.json", r#"{"$sch\u0065ma": "sc.json"}"#));
+        // JSON5 reads an escaped character that has no escape of its own as itself.
+        files.push(("h.json5", r#"{"$schem\a": "sc.json"}"#));
         let dir = workdir(&files);
         assert_eq!(picked_by(&dir, &["f.json"]), "kc");
         assert_eq!(picked_by(&dir, &["g.json"]), "kc");
+        assert_eq!(picked_by(&dir, &["h.json5"]), "kc");
     }
 
     #[test]
@@ -3158,7 +3757,7 @@ l.jsonl:2:34: error[schema] Additional properties are not allowed ('x' was unexp
     #[test]
     fn file_and_schema_errors_cannot_be_reconfigured() {
         let dir = workdir(&[("schema.json", "{}"), ("ok.json", "{}")]);
-        for rule in ["schema", "unreadable"] {
+        for rule in ["schema", "unreadable", "syntax"] {
             fs::write(
                 dir.join("jsonvet.toml"),
                 format!("[rules]\n{rule} = \"warn\"\n"),
@@ -4203,7 +4802,10 @@ mod file_reads {
     #[test]
     fn an_error_in_a_symlinked_config_file_shows_no_value_from_it() {
         let dir = workdir(&[
-            ("secret.toml", "[rules]\nsyntax = \"ghp_SECRETTOKEN123\"\n"),
+            (
+                "secret.toml",
+                "[rules]\nduplicate-key = \"ghp_SECRETTOKEN123\"\n",
+            ),
             ("r/x.json", "{}"),
         ]);
         let user = dir.join("no-user");
@@ -4212,7 +4814,7 @@ mod file_reads {
         assert_eq!(code, 2);
         assert!(
             err.ends_with(
-                "/r/jsonvet.toml:2:10: invalid setting, not shown because the file is a symlink\n"
+                "/r/jsonvet.toml:2:17: invalid setting, not shown because the file is a symlink\n"
             ),
             "{err}"
         );
@@ -4429,6 +5031,120 @@ fn json_output_matches_its_published_schema() {
     assert!(!validator.is_valid(&json));
 }
 
+#[test]
+fn json_error_format_ignores_option_values_and_existing_files() {
+    let dir = workdir(&[("--format=json", "{}"), ("--format=text", "{}")]);
+    for args in [
+        &[
+            "--format",
+            "json",
+            "--stdin-filename",
+            "--format=text",
+            "--frmat",
+        ][..],
+        &["--format", "json", "--format=text", "--frmat"],
+    ] {
+        let (code, out, err) = jsonvet_stderr(&dir, args);
+        assert_eq!(code, 2);
+        assert_eq!(err, "", "{args:?}: {err}");
+        let json: serde_json::Value = serde_json::from_str(&out).expect("JSON error");
+        assert_eq!(json["errors"].as_array().map(Vec::len), Some(1));
+    }
+    for args in [
+        &["--stdin-filename", "--format=json", "--frmat"][..],
+        &["--format=json", "--frmat"],
+    ] {
+        let (code, out, err) = jsonvet_stderr(&dir, args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+        assert!(err.contains("unknown option"), "{args:?}: {err}");
+    }
+}
+
+#[test]
+fn json_config_errors_leave_fixed_stdin_stdout_empty() {
+    let dir = workdir(&[]);
+    for stdin in [&["-"][..], &["--stdin-filename", "input.json"]] {
+        let mut args = vec!["--fix", "--format", "json", "--config", "gone.toml"];
+        args.extend_from_slice(stdin);
+        let (code, out, err) = jsonvet_stdin(&dir, &args, "{}");
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {out}{err}");
+        let json: serde_json::Value = serde_json::from_str(&err).expect("JSON error on stderr");
+        assert_eq!(json["errors"].as_array().map(Vec::len), Some(1));
+    }
+}
+
+#[test]
+fn json_argument_errors_leave_fixed_stdin_stdout_empty() {
+    let dir = workdir(&[
+        ("-existing", "{}"),
+        ("--exists", "{}"),
+        ("--no-config", "{}"),
+    ]);
+    for args in [
+        &["--fix", "--format", "json", "-", "--unknown"][..],
+        &["--unknown", "--fix", "--format", "json", "-"],
+        &[
+            "--fix",
+            "--format",
+            "json",
+            "--stdin-filename",
+            "input.json",
+            "--unknown",
+        ],
+        &["--unknown", "--fix", "--format", "json", "--", "-"],
+        &["--fix=typo", "--fix", "--format=json", "-"],
+        &["--fix", "--format=json", "--format=bogus", "-"],
+        &[
+            "--fix",
+            "--format=json",
+            "--stdin-filename",
+            "-",
+            "--no-config",
+            "--unknown",
+        ],
+    ] {
+        let (code, out, err) = jsonvet_stdin(&dir, args, "{}");
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {out}{err}");
+        let json: serde_json::Value = serde_json::from_str(&err).expect("JSON error on stderr");
+        assert_eq!(json["errors"].as_array().map(Vec::len), Some(1));
+    }
+    for args in [
+        &["--fix", "--format", "json", "--config", "-", "--unknown"][..],
+        &[
+            "--fix",
+            "--format",
+            "json",
+            "--stdin-filename",
+            "-",
+            "--exists",
+            "--unknown",
+        ],
+        &[
+            "--fix",
+            "--format",
+            "json",
+            "--stdin-filename",
+            "-",
+            "-existing",
+            "--unknown",
+        ],
+        &["--unknown", "--format", "json", "--", "--fix", "-"],
+        &["--fix=typo", "--format=json", "-"],
+        &["--format=json", "--fix=typo", "-"],
+    ] {
+        let (code, out, err) = jsonvet_stdin(&dir, args, "{}");
+        assert_eq!((code, err.as_str()), (2, ""), "{args:?}: {out}{err}");
+        let json: serde_json::Value = serde_json::from_str(&out).expect("JSON error on stdout");
+        assert_eq!(json["errors"].as_array().map(Vec::len), Some(1));
+    }
+    for format in ["--format=text", "--format=sarif"] {
+        let args = ["--unknown", "--format=json", format];
+        let (code, out, err) = jsonvet_stderr(&dir, &args);
+        assert_eq!((code, out.as_str()), (2, ""), "{args:?}: {out}{err}");
+        assert!(err.contains("unknown option"), "{args:?}: {err}");
+    }
+}
+
 /// With `--format json`, a usage error or a bad schema is a JSON document with `errors` on
 /// standard output, still with exit 2, and the published schema accepts it.
 #[test]
@@ -4450,7 +5166,7 @@ fn json_usage_and_schema_errors_are_documents() {
         assert_eq!(code, 2, "{args:?}: {out}{err}");
         assert_eq!(err, "", "{args:?}");
         let json: serde_json::Value = serde_json::from_str(&out).expect("JSON output");
-        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["schema_version"], 2);
         assert_eq!(json["diagnostics"], serde_json::json!([]));
         let message = json["errors"][0]["message"].as_str().expect("a message");
         assert!(message.contains(needle), "{args:?}: {out}");
@@ -4499,6 +5215,60 @@ fn json_usage_and_schema_errors_are_documents() {
             "{out}"
         );
     }
+}
+
+/// With `--format jsonl`, a write that fails after the checks, of the fixed text or of the fix
+/// count, still leaves exactly one summary, last, whose `exit_code` is the process's.
+#[cfg(target_os = "linux")] // macOS has no /dev/full
+#[test]
+fn a_json_lines_run_with_a_failed_write_has_one_true_summary() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let dir = workdir(&[("dup.json", "{\"a\":1,\"a\":2}\n")]);
+    let summaries = |report: &[u8], code: Option<i32>| {
+        let report = String::from_utf8_lossy(report);
+        let lines: Vec<serde_json::Value> = report
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+            .collect();
+        let found: Vec<_> = lines.iter().filter(|r| r["type"] == "summary").collect();
+        assert_eq!(found.len(), 1, "{report}");
+        assert_eq!(lines.last(), Some(found[0]), "{report}");
+        assert_eq!(
+            found[0]["exit_code"].as_i64(),
+            code.map(i64::from),
+            "{report}"
+        );
+    };
+    // The fixed text on standard output cannot be written; the report is on standard error.
+    let full = fs::File::create("/dev/full").expect("open /dev/full");
+    let mut child = command(env!("CARGO_BIN_EXE_jsonvet"))
+        .args(["--format", "jsonl", "--fix", "-"])
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run jsonvet");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"{\"a\":1,}")
+        .expect("write stdin");
+    let out = child.wait_with_output().expect("run jsonvet");
+    assert_eq!(out.status.code(), Some(2));
+    summaries(&out.stderr, out.status.code());
+    // The fix count on standard error cannot be written; the report is on standard output.
+    let full = fs::File::create("/dev/full").expect("open /dev/full");
+    let out = command(env!("CARGO_BIN_EXE_jsonvet"))
+        .args(["--format", "jsonl", "--unsafe-fixes", "--fix", "dup.json"])
+        .current_dir(&dir)
+        .stderr(full)
+        .output()
+        .expect("run jsonvet");
+    assert_eq!(out.status.code(), Some(2));
+    summaries(&out.stdout, out.status.code());
 }
 
 /// A JSON error document that cannot be written is a failed write (exit 2 and a message), not a
@@ -4560,7 +5330,13 @@ fn lsp_message(body: &serde_json::Value) -> Vec<u8> {
 fn lsp_checks_a_document_over_stdio_and_exits_0_after_shutdown() {
     use serde_json::json;
     use std::io::{BufRead, BufReader, Read, Write};
-    let dir = workdir(&[("jsonvet.toml", "")]);
+    let dir = workdir(&[
+        ("jsonvet.toml", ""),
+        (
+            "s.json",
+            r#"{"properties":{"a":{"title":"Level","enum":[1,2]}}}"#,
+        ),
+    ]);
     let path = dir.join("a.json").to_string_lossy().replace('\\', "/");
     let uri = format!("file:///{}", path.trim_start_matches('/'));
     let mut child = command(env!("CARGO_BIN_EXE_jsonvet"))
@@ -4573,14 +5349,19 @@ fn lsp_checks_a_document_over_stdio_and_exits_0_after_shutdown() {
         .spawn()
         .expect("run jsonvet lsp");
     let mut input = child.stdin.take().expect("stdin");
-    let text = "{\"a\": 1, \"a\": 2}";
+    let text = r#"{"$schema":"s.json", "a": 1, "a": 2}"#;
+    let key = text.find(r#""a""#).expect("a key") + 1;
+    let value = text.find(": 1").expect("a value") + 2;
+    let at = |character| json!({"textDocument": {"uri": uri}, "position": {"line": 0, "character": character}});
     let messages = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}}),
         json!({"jsonrpc": "2.0", "method": "initialized", "params": {}}),
         json!({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {"textDocument": {
             "uri": uri, "languageId": "json", "version": 1, "text": text,
         }}}),
-        json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/completion", "params": at(value)}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "textDocument/hover", "params": at(key)}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "shutdown"}),
         json!({"jsonrpc": "2.0", "method": "exit"}),
     ];
     for message in &messages {
@@ -4624,7 +5405,9 @@ fn lsp_checks_a_document_over_stdio_and_exits_0_after_shutdown() {
     assert_eq!(published["method"], "textDocument/publishDiagnostics");
     let diagnostic = &published["params"]["diagnostics"][0];
     assert_eq!(diagnostic["code"], "duplicate-key");
-    assert_eq!(read()["id"], 2);
+    assert_eq!(read()["result"][0]["textEdit"]["newText"], "1");
+    assert_eq!(read()["result"]["contents"]["value"], "Level");
+    assert_eq!(read()["id"], 4);
     drop(input);
     assert_eq!(child.wait().expect("an exit").code(), Some(0));
     no_hang(start);

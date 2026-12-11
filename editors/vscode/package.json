@@ -2,8 +2,9 @@
   "name": "jsonvet",
   "displayName": "jsonvet",
   "description": "Problems, safe fixes and formatting for JSON, JSONC, JWCC, JSON5 and JSON Lines, from the jsonvet language server.",
-  "version": "3.5.1",
+  "version": "4.1.1",
   "publisher": "simonvanlierde",
+  "icon": "icon.png",
   "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
@@ -34,6 +35,9 @@
   "main": "./out/extension.js",
   "files": [
     "out/extension.js",
+    "bin/jsonvet",
+    "bin/jsonvet.exe",
+    "icon.png",
     "README.md",
     "LICENSE-MIT",
     "LICENSE-APACHE"
@@ -41,7 +45,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "jsonvet runs a program found on PATH, which in an untrusted folder could be one the folder holds."
+      "description": "Where no jsonvet comes with the extension, it runs one found on PATH, which in an untrusted folder could be one the folder holds."
     }
   },
   "contributes": {
@@ -74,7 +78,15 @@
           "type": "string",
           "default": "",
           "scope": "machine",
-          "markdownDescription": "The `jsonvet` program to run, such as `/usr/local/bin/jsonvet`. Empty: `jsonvet` on `PATH`. Takes effect after a reload."
+          "markdownDescription": "The `jsonvet` program to run, such as `/usr/local/bin/jsonvet`. Empty: the jsonvet that comes with the extension, or `jsonvet` on `PATH` on a platform without one. Takes effect after a reload."
+        },
+        "jsonvet.maxProblems": {
+          "type": "integer",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 9007199254740991,
+          "scope": "window",
+          "markdownDescription": "Maximum number of jsonvet diagnostics sent per file before VS Code filters them. Set to `0` for no limit. Changing this setting restarts the language server."
         }
       }
     }
@@ -82,17 +94,19 @@
   "scripts": {
     "build": "esbuild src/extension.ts --bundle --platform=node --format=cjs --external:vscode --minify --outfile=out/extension.js",
     "check": "biome check && tsc --noEmit",
-    "test": "node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON src/*.test.ts"
+    "test": "node --test --disable-warning=MODULE_TYPELESS_PACKAGE_JSON src/*.test.ts src/*.test.mjs"
   },
   "dependencies": {
-    "vscode-languageclient": "11.0.0"
+    "vscode-languageclient": "11.0.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.4",
+    "@biomejs/biome": "2.6.9",
     "@types/node": "20.19.43",
     "@types/vscode": "1.91.0",
+    "@vscode/vsce": "4.1.1",
     "esbuild": "0.28.2",
+    "ovsx": "1.4.0",
     "typescript": "7.0.2"
   },
-  "packageManager": "pnpm@12.17.0"
+  "packageManager": "pnpm@12.24.0"
 }

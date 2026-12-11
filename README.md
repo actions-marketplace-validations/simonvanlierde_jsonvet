@@ -2,7 +2,6 @@
 
 [![CI](https://github.com/simonvanlierde/jsonvet/actions/workflows/ci.yml/badge.svg)](https://github.com/simonvanlierde/jsonvet/actions/workflows/ci.yml)
 [![codecov](https://codecov.io/gh/simonvanlierde/jsonvet/branch/main/graph/badge.svg)](https://codecov.io/gh/simonvanlierde/jsonvet)
-[![CodSpeed](https://img.shields.io/endpoint?url=https://codspeed.io/badge.json)](https://app.codspeed.io/simonvanlierde/jsonvet?utm_source=badge)
 [![PyPI](https://img.shields.io/pypi/v/jsonvet)](https://pypi.org/project/jsonvet/)
 [![crates.io](https://img.shields.io/crates/v/jsonvet)](https://crates.io/crates/jsonvet)
 [![Marketplace](https://img.shields.io/badge/marketplace-jsonvet-blue?logo=github)](https://github.com/marketplace/actions/jsonvet)
@@ -12,7 +11,10 @@
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.23461825.svg)](https://doi.org/10.5281/zenodo.23461825)
 
 A linter and formatter for JSON, I-JSON, JSONC, HuJSON (JWCC), JSON5 and JSON Lines. It finds
-syntax errors and duplicate keys, and tells you the exact line and column:
+syntax errors and duplicate keys and reports the exact line and column.
+
+[Try it in your browser](https://simonvanlierde.com/jsonvet/). Edit the sample, or paste your own
+text to check, fix, or format it on your machine.
 
 ```text
 config.json:4:5: error[duplicate-key] duplicate key $.server.port (first at 2:5)
@@ -20,61 +22,83 @@ package.json:2:14: error[syntax] missing `,`
 events.jsonl:12:1: error[syntax] blank line; JSON Lines needs a value on every line
 ```
 
-It replaces check-json5, a Python hook, and is up to **1,965 times faster** than check-json5 1.4.1
-on JSON5 files, and 6-39x on JSON and JSONC ([figures](https://github.com/simonvanlierde/jsonvet/blob/main/docs/design.md#speed)).
+<!-- speed:start -->
+On a 1.8 MB JSON5 file, jsonvet 4.1 took 10.0 ms and check-json5 1.4.1 took 20.5 s.
+On 1,100 config files, they took 7.4 ms and 56 ms.
+<!-- speed:end -->
+See the [benchmark method and other results](https://github.com/simonvanlierde/jsonvet/blob/main/docs/design.md#speed).
+If you use the old hook, see [how to switch](#coming-from-check-json5).
 
-**Try it in your browser:** the [playground](https://simonvanlierde.com/jsonvet/) checks, fixes
-and formats the text you paste. Nothing to install, and the text stays on your machine.
-
-- **Six dialects, one parser.** Each file is checked in the dialect its extension implies.
+- **Six dialects, one parser.** The filename sets the default. Plain `.json` uses JSON5.
+  For strict JSON, use `--dialect json:package.json`.
 - **Fixes.** `--fix` repairs what has a safe fix, such as a stray byte order mark.
 - **Formatting that keeps comments.** `jsonvet fmt` lays out all six dialects
   and leaves your comments where they are.
 - **JSON Schema with positions.** Each schema error points at its value's line and column.
-  Default runs stay offline; `--schema-catalog` opts into SchemaStore downloads.
-- **Fits CI.** A pre-commit or prek hook, a GitHub Action, a command or a Rust library, with text,
-  SARIF or JSON output.
+  Default runs stay offline; `--schema-catalog` opts into SchemaStore downloads, and
+  `remote-schemas` in your own config file into `$schema` URL downloads.
+- **Fits CI.** A pre-commit or prek hook, a GitHub Action, a command or a Rust library.
+  The CLI writes text, SARIF, JSON, JSON Lines, or GitLab Code Quality reports.
 
 ## Quick start
 
 ### Pre-commit or prek hook
 
-Add this to `.pre-commit-config.yaml` (for [pre-commit](https://pre-commit.com) or
-[prek](https://github.com/j178/prek)):
+Save this as `.pre-commit-config.yaml` for [pre-commit](https://pre-commit.com) or
+[prek](https://github.com/j178/prek). If you have a config, add the repository entry to `repos`.
 
 ```yaml
-- repo: https://github.com/simonvanlierde/jsonvet
-  rev: v3.5.1
-  hooks:
-    - id: jsonvet
-    - id: jsonvet-format
+repos:
+  - repo: https://github.com/simonvanlierde/jsonvet
+    rev: v4.1.1
+    hooks:
+      - id: jsonvet
 ```
 
-`jsonvet-format` rewrites files, so a commit that changes one fails and you commit again. Add
-`args: [--fix]` to `jsonvet` to repair what has a safe fix
-([Fixing](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#fixing)). Both hooks are in the same block, but each works alone.
+Run `prek run jsonvet --all-files` or `pre-commit run jsonvet --all-files` to try the hook.
+To format on commit, add `- id: jsonvet-format` as another hook in the same `hooks` list.
+The formatter rewrites files. If it changes any, stage the result and commit again.
+To apply safe fixes, add `args: [--fix]` to `jsonvet`. See
+[Fixing](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#fixing).
 
-It checks files by name: `.json`, `.jsonc`, `.json5`, `.jsonl`, `.ndjson`, `.geojson`, `.jsonld`,
+The hook checks files by name: `.json`, `.jsonc`, `.json5`, `.jsonl`, `.ndjson`, `.geojson`, `.jsonld`,
 `.hujson`, `.jwcc`, `.code-workspace`, `.code-snippets`, `.webmanifest` and `.babelrc`.
 
-Options go in `args`, such as `args: [--strict, package.json]` to hold `package.json` to strict
+Options go in `args`, such as `args: [--dialect, 'json:package.json']` to hold `package.json` to strict
 JSON. The hook installs a prebuilt binary from PyPI, so you need no Rust. On Linux the wheel needs glibc
 2.28 or newer; older systems build from the source distribution, which needs Rust.
 
 ### GitHub Action
 
+Add these steps to a job in your workflow.
+
 ```yaml
-- uses: simonvanlierde/jsonvet@v3
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+    with:
+      persist-credentials: false
+  - uses: simonvanlierde/jsonvet@v4
 ```
 
-The step fails when a file has an error, and each problem shows up as an annotation on the pull
-request. Before it installs jsonvet from PyPI, it checks that the wheel came from this
-repository's release workflow. Its inputs are in the
+The step fails when a file has an error. The default text output also emits annotations, subject
+to GitHub's display limits. On a runner with `gh`, the Action checks the wheel's attestation
+before installing it by default. See the inputs and verification conditions in the
 [reference](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#github-action).
 
-The Action only checks. To check formatting too, add a step with `run: uvx jsonvet fmt --check .`.
-To see the problems in GitHub code scanning, set `sarif: jsonvet.sarif` and upload that file, as in
-[this workflow](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#code-scanning).
+To check formatting too, append these steps to the job's `steps` list.
+
+```yaml
+- uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+- run: uvx jsonvet fmt --check .
+```
+
+To see the problems in GitHub code scanning, use the
+[SARIF workflow](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#code-scanning).
+
+### Trunk Code Quality
+
+Use the [custom linter example](https://simonvanlierde.com/jsonvet/docs/usage.html#trunk-code-quality)
+to run jsonvet from Trunk.
 
 ### Command line
 
@@ -97,7 +121,7 @@ A folder stands for the JSON-like files under it, skipping hidden and ignored fi
 standard input. The [reference](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#fixing)
 covers `--fix`, [formatting](https://github.com/simonvanlierde/jsonvet/blob/main/docs/format.md)
 covers `jsonvet fmt`, and [editors](https://github.com/simonvanlierde/jsonvet/blob/main/docs/editors.md)
-covers `jsonvet lsp` in Neovim, Helix and other editors, and building the VS Code extension.
+covers `jsonvet lsp` in Neovim, Helix, Zed and other editors, and building the VS Code extension.
 `jsonvet --help` lists every option, and the
 [reference](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md) has the details.
 
@@ -123,7 +147,7 @@ The API is on [docs.rs](https://docs.rs/jsonvet).
 
 | Dialect  | Adds to JSON                                                                 | Default for                                                          |
 | -------- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `json`   | nothing ([RFC 8259](https://www.rfc-editor.org/rfc/rfc8259))                  | none; choose it with `--dialect` or `--strict`                       |
+| `json`   | nothing ([RFC 8259](https://www.rfc-editor.org/rfc/rfc8259))                  | none; choose it with `--dialect json`                       |
 | `i-json` | stricter content ([RFC 7493](https://www.rfc-editor.org/rfc/rfc7493))         | none                                                                 |
 | `jsonc`  | `//` and `/* */` comments                                                    | `.jsonc`, `.code-workspace`, `.code-snippets`                        |
 | `jwcc`   | comments and trailing commas ([HuJSON](https://github.com/tailscale/hujson)) | `.hujson`, `.jwcc`                                                   |
@@ -131,14 +155,19 @@ The API is on [docs.rs](https://docs.rs/jsonvet).
 | `jsonl`  | one JSON value per line ([JSON Lines](https://jsonlines.org/))               | `.jsonl`, `.ndjson`                                                  |
 
 Any other extension is checked as JSON5. `.json` defaults to JSON5 because most `.json` files that
-fail as JSON are config files with comments. To check a file as strict JSON, use
-`--dialect json:package.json`.
+fail as JSON are config files with comments. A first-line [JSONC modeline](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#jsonc-modelines)
+selects JSONC. To check a file as strict JSON, use `--dialect json:package.json`.
+
+See the [JSON5 suite](https://github.com/simonvanlierde/jsonvet/blob/main/crates/jsonvet/tests/conformance.rs)
+and [scored JSON5 cases](https://simonvanlierde.com/jsonvet/docs/conformance.html#json5).
+The [rule tests](https://github.com/simonvanlierde/jsonvet/blob/main/crates/jsonvet/tests/cases.rs)
+include I-JSON.
 
 ## Rules
 
 | Rule                    | Reports                                                           | Default                                          |
 | ----------------------- | ----------------------------------------------------------------- | ------------------------------------------------ |
-| `syntax`                | the first syntax error; checking stops there                      | error                                            |
+| `syntax`                | up to 100 syntax errors in the file                                | error                                            |
 | `duplicate-key`         | a key repeated in one object, with both positions and its path    | error                                            |
 | `invalid-number`        | a number a double cannot hold, or an integer past ±(2⁵³ − 1)      | error in `i-json`, off elsewhere                 |
 | `invalid-code-point`    | a lone surrogate or a noncharacter in a string                    | error in `i-json`, off elsewhere                 |
@@ -219,23 +248,28 @@ schema paths and the limits are in the
 
 ## Coming from check-json5
 
-Bump `rev` to the newest tag. The `check-json5` hook id, the `check-json5` command and `--strict`
-keep working through 3.x.
+Use the `jsonvet` package, command and hook ID in 4.0. See the
+[migration guide](https://github.com/simonvanlierde/jsonvet/blob/main/docs/usage.md#coming-from-check-json5)
+for hook and flag changes.
 
 jsonvet gives the same pass or fail as 1.4.1, apart from a few
 [edge cases](https://github.com/simonvanlierde/jsonvet/blob/main/docs/design.md#known-differences-from-14).
 One change can fail a file that passed: `.jsonc`, `.code-workspace` and `.code-snippets` files
-are now checked as JSONC, and `.hujson` and `.jwcc` files as JWCC. To keep the old verdict, add
-`--dialect json5:GLOB`.
+are now checked as JSONC, and `.hujson` and `.jwcc` files as JWCC. To keep the old JSON5 check for
+`.jsonc` files, pass the dialect override in the hook's arguments.
+
+```yaml
+- id: jsonvet
+  args: [--dialect, 'json5:*.jsonc']
+```
 
 ## How it is tested
 
 The tests run on Linux, macOS and Windows, with fuzzing, mutation testing and a comparison with
-check-json5 1.4.1. A
-[conformance matrix](https://github.com/simonvanlierde/jsonvet/blob/main/docs/conformance.md)
-runs the same files against 18 other parsers in four languages (27 runs with jsonvet's own and the
-duplicate-key variants), and shows where each one disagrees
-with the expected verdict.
+check-json5 1.4.1. The [conformance report](https://simonvanlierde.com/jsonvet/docs/conformance.html)
+runs the same files against 18 other parsers in four languages. Its 27 runs include jsonvet and
+the duplicate-key variants. Use the [interactive matrix](https://simonvanlierde.com/jsonvet/docs/matrix.html)
+to see what each parser did on an individual file.
 
 ## Development
 
@@ -258,7 +292,7 @@ the full check and lint suite.
   [architecture](https://github.com/simonvanlierde/jsonvet/blob/main/docs/architecture.md),
   [accessibility](https://github.com/simonvanlierde/jsonvet/blob/main/docs/accessibility.md) and
   [CHANGELOG](https://github.com/simonvanlierde/jsonvet/blob/main/CHANGELOG.md).
-- The same docs as web pages: <https://simonvanlierde.com/jsonvet/docs/>.
+- The same docs as [web pages](https://simonvanlierde.com/jsonvet/docs/).
 - [CONTRIBUTING.md](https://github.com/simonvanlierde/jsonvet/blob/main/CONTRIBUTING.md),
   [roadmap](https://github.com/simonvanlierde/jsonvet/blob/main/docs/roadmap.md) and
   [GOVERNANCE.md](https://github.com/simonvanlierde/jsonvet/blob/main/GOVERNANCE.md).

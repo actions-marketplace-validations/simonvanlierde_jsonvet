@@ -1,7 +1,8 @@
 # Formatting
 
-`jsonvet fmt` rewrites files in all six dialects and keeps their
-comments. Why it works this way is in [design.md](design.md).
+Use `jsonvet fmt` to format files in all six dialects and keep their comments. Use
+`jsonvet fmt --check` in CI to list files that would change. See [design.md](design.md) for why it
+works this way.
 
 ```bash
 jsonvet fmt config/ package.json   # rewrite the files in place
@@ -12,13 +13,15 @@ jsonvet fmt - < in.json            # standard input to standard output
 A file literally named `fmt` needs `./fmt`, because `fmt` as the first argument is the
 subcommand. Plain `jsonvet FILE...` still checks.
 
-The pre-commit hook is `jsonvet-format`:
+The pre-commit hook is `jsonvet-format`. In an existing config, add it to the repository's
+`hooks` list, or add the repository entry to `repos`.
 
 ```yaml
-- repo: https://github.com/simonvanlierde/jsonvet
-  rev: v3.5.1
-  hooks:
-    - id: jsonvet-format
+repos:
+  - repo: https://github.com/simonvanlierde/jsonvet
+    rev: v4.1.1
+    hooks:
+      - id: jsonvet-format
 ```
 
 ## What it does
@@ -37,8 +40,8 @@ The pre-commit hook is `jsonvet-format`:
   container go.
 - A block comment over several lines moves its later lines by as many columns as the comment
   itself moved. A line follows only if it has no indent or its indent starts with the formatter's
-  indent character (a space, or a tab with `indent = "tab"`), and the move is a whole number of them; a line
-  that cannot follow, a blank line, and a move that is not a whole number of tabs leave the
+  indent character (a space, or a tab with `indent = "tab"`), and the move is a whole number of them.
+  A line that cannot follow, a blank line, and a move that is not a whole number of tabs leave the
   lines as written. Line comments and one-line block comments are not touched.
 - Strings and numbers keep their spelling, apart from line endings. No escape is added or removed.
 - The file ends with exactly one newline. Line endings follow the first line ending in the file:
@@ -80,7 +83,8 @@ of these that sets it:
    search finds no project config file.
 4. The default.
 
-So the project decides, and `jsonvet fmt --check` gives the same answer on every machine.
+Commit a `jsonvet.toml` or `[tool.jsonvet]` configuration for the files you check in CI so personal
+settings cannot change the result.
 
 ```toml
 [format]
@@ -89,6 +93,7 @@ width = 100             # columns, 1 or more
 normalize-json5 = true  # JSON5 files only
 bracket-spacing = false # {"a": 1} instead of { "a": 1 }
 fill-numbers = true     # as many numbers on a line as fit
+sort-keys = true        # keys in code point order, comments kept with them
 
 [[per-file-format]]
 files = "generated/*.json"
@@ -102,9 +107,10 @@ sets, so later entries win for those keys. In `pyproject.toml`, use
 `[[tool.jsonvet.per-file-format]]`. In your own config, globs are relative to the working directory.
 The same overrides apply in the editor and with `--stdin-filename`.
 
-`.editorconfig` is read in part: `indent_style`, `indent_size` and `max_line_length`, in sections
-with the glob `*`, `*.json` or `*.{json,jsonc}`, and `root = true`. Sections with a path in the
-glob are skipped. A tab counts as four columns when jsonvet measures a line.
+`.editorconfig` is read in part: `indent_style`, `indent_size` (and `tab_width` for
+`indent_size = tab`), `max_line_length` and `root = true`. Section globs follow the EditorConfig
+spec, paths included: `[src/**.json]` applies to the JSON files below `src` next to that
+`.editorconfig`. A tab counts as four columns when jsonvet measures a line.
 
 Each kind of file is looked up on its own:
 
@@ -166,12 +172,59 @@ many numbers on each line as fit in the width, and the rest wrap:
 
 It is off by default, so existing files keep their layout.
 
+## sort-keys
+
+Added in 4.2.0. Earlier versions reject the key.
+
+With `sort-keys = true`, the keys of every object, at every depth, are sorted by Unicode code
+point, as `pretty-format-json` and Python's `sorted` do. Quotes and escapes do not count: `"b"`,
+`'b'`, `b` and `"\u0062"` are the same key. The sort is stable, so duplicate keys keep their order.
+
+```jsonc
+{
+  // build settings
+  "watch": false,
+  // where the output goes
+  "out": "dist", // relative to this file
+  "clean": true
+  // more to come
+}
+```
+
+becomes
+
+```jsonc
+{
+  // build settings
+  "clean": true,
+  // where the output goes
+  "out": "dist", // relative to this file
+  "watch": false
+  // more to come
+}
+```
+
+- A comment on the lines just above a key, before it on its line, or at the end of its line moves
+  with the key. A blank line moves with what follows it.
+- The comments between the `{` and the first key stay at the top of the object, the comments after
+  the last key stay at the bottom, and the comments in an empty object stay in it. They belong to
+  no key.
+- `--fix` and range formatting in the language server never sort. Formatting the whole file in the
+  language server follows the setting.
+- Sorting leaves the file unchanged if it would reorder keys in an object that contains a
+  suppression that hides a problem, or the hidden problem itself. The formatter cannot tell
+  whether the suppression would still hide the same problem after the sort.
+
+It is off by default.
+
 ## Options
 
-`jsonvet fmt` takes `--check`, `--dialect`, `--strict`, `--config`, `--no-config` and
-`--stdin-filename`, which work as for a check. The options for checking (`--format`, `--color`,
-`--schema`, `--max-warnings`, `--error`, `--warn`, `--ignore`, `--fix` and `--unsafe-fixes`) are a
-usage error under `fmt`.
+`jsonvet fmt` takes `--check`, `--dialect`, `--config`, `--no-config` and
+`--stdin-filename`. `--no-config` skips the project and personal jsonvet settings. The formatter
+still reads `.editorconfig`. The check options `--format`, `--color`, `--schema`,
+`--schema-catalog`, `--require-schema-files`, `--max-warnings`, `--error`, `--warn`,
+`--ignore`, `--fix` and `--unsafe-fixes` are usage errors under `fmt`. So is
+[`--inspect`](usage.md#inspect-a-file), which reports a file's check policy.
 With no files, `jsonvet fmt` does nothing, as a bare `jsonvet` does. With `--check` nothing is
 written. Each file that would change is printed, and the exit status is 1 if there is one.
 Standard input goes to standard output; with `--check` it prints only its name.
@@ -197,6 +250,5 @@ is more, jsonvet works out its size without building it, prints
 
 ## Not done yet
 
-- Sorting keys.
 - Range formatting from the command line. The language server formats a range
   ([editors](editors.md)).

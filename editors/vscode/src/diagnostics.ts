@@ -39,3 +39,37 @@ export function afterAnswer<T extends string>(
 ): { remember: boolean; disable: boolean } {
   return { remember: choice !== undefined, disable: choice === turnOff };
 }
+
+/// The program to run as the server: the `jsonvet.path` setting when set, else the jsonvet bundled
+/// with a platform package, else `jsonvet` from PATH, as in the universal package.
+export function serverCommand(setting: string | undefined, bundled: string | undefined): string {
+  return setting || bundled || "jsonvet";
+}
+
+/// The error message for a `jsonvet` that cannot be started because the program is missing, or
+/// undefined for any other failure. vscode-languageclient rejects with a string or an Error whose
+/// text holds Node's `spawn <program> ENOENT`. The extension reads `jsonvet.path` only when it
+/// activates, so a new value takes a window reload.
+export function missingProgramMessage(error: unknown, program: string): string | undefined {
+  if (!String(error).includes("ENOENT")) {
+    return undefined;
+  }
+  return `jsonvet was not found (tried "${program}"). Install it with \`uv tool install jsonvet\`, or set jsonvet.path to the program, then reload the window.`;
+}
+
+/// The error message for a `jsonvet` that runs but is older than 3.4.0, the first release with
+/// `jsonvet lsp`, from its `--version` output; undefined for a newer or unreadable version. An
+/// older jsonvet reads `lsp` as a file name and exits 1, which the client only reports as a
+/// connection that got disposed.
+export function oldProgramMessage(versionOutput: string, program: string): string | undefined {
+  const match = /^jsonvet (\d+)\.(\d+)\.\d+/m.exec(versionOutput);
+  if (!match) {
+    return undefined;
+  }
+  const [major, minor] = [Number(match[1]), Number(match[2])];
+  if (major > 3 || (major === 3 && minor >= 4)) {
+    return undefined;
+  }
+  const version = match[0].slice("jsonvet ".length);
+  return `jsonvet ${version} (tried "${program}") has no language server, which came in 3.4.0. Upgrade it with \`uv tool upgrade jsonvet\`, or set jsonvet.path to a newer one, then reload the window.`;
+}

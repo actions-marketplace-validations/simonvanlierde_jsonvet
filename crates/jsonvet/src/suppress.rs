@@ -31,7 +31,7 @@ pub(crate) fn marked(body: &[u8]) -> bool {
 
 /// Whether a suppression can hide one of `rule`'s problems on a line: the per-line rules other
 /// than `unused-suppression`, whose problems are added after the suppressions apply.
-pub(crate) fn hideable(rule: Rule) -> bool {
+fn hideable(rule: Rule) -> bool {
     hides(rule) && rule != Rule::UnusedSuppression
 }
 
@@ -845,6 +845,21 @@ mod tests {
         let text = "{\"a\": 1,\n// jsonvet-ignore invalid-number\n\"b\": 1e999,\n\"a\": 2\n}";
         let fixed = try_fix(text, &config, true, None).expect("a fix");
         assert_eq!(fixed.fixes[0].rule, Rule::DuplicateKey);
+    }
+
+    #[test]
+    fn a_fix_does_not_move_a_suppression_onto_the_next_line_through_a_comment() {
+        // Dropping the first "b" and its line break would put the suppression's comment on the
+        // line of `/* x */ a`, so it would then hide the line after.
+        let text = "{\n/* jsonvet-ignore duplicate-key */\"b\":1,\n/* x */a:{\"a\":1,\"a\":2}, \n\"b\":1,}";
+        let config = Config::new(Dialect::Json5);
+        // So the first "b" stays, and with it the duplicate: nothing is fixed.
+        let problems = try_fix(text, &config, true, None)
+            .expect_err("no fix")
+            .expect("the problems");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert_eq!(problems[0].rule(), Rule::DuplicateKey);
+        assert_eq!(&text[problems[0].offset()..problems[0].end()], "\"b\"");
     }
 
     #[test]

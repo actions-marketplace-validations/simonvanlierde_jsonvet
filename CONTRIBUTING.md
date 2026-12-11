@@ -19,10 +19,13 @@ Some checks need tools that `mise.toml` does not install:
 | --- | --- |
 | valgrind and gungraun-runner | `just counts` and `just scaling` (Linux only) |
 | samply, perf | `just profile` and `just counters` (perf: Linux only) |
-| wasm-bindgen-cli and wasm-opt | `just playground` |
+| `wasm32-unknown-unknown` Rust target and wasm-bindgen-cli | `just playground` |
 | docker | `just matrix` |
 | pnpm (Node comes from `mise.toml`) | `just vsix`, `just playground` and the `vscode` job |
 | cargo-release | releasing |
+
+For `just playground`, run `rustup target add wasm32-unknown-unknown`. Use the
+`wasm-bindgen-cli` version that matches `cargo pkgid --locked wasm-bindgen`.
 
 ## Checks
 
@@ -36,11 +39,11 @@ where CI fails.
 `just check` leaves out these jobs in `ci.yml`:
 
 - `test` on the other two OSes, with clippy there too, since code behind `cfg(unix)` or
-  `cfg(windows)` warns only on its own OS. On macOS it also runs `scripts/test-action.sh`, the
-  Action script's tests, under bash 3.2. Run `bash scripts/test-action.sh` yourself when you change
-  `scripts/action.sh`.
-- `msrv`, `scaling`, `bench` and `differential`: `just msrv`, `just scaling`, `just counts` and
-  `just differential`.
+  `cfg(windows)` warns only on its own OS.
+- `scripts/test-action.sh`, the Action script's tests, which `test` runs on Linux and on macOS
+  under bash 3.2. Run `bash scripts/test-action.sh` yourself when you change `scripts/action.sh`.
+- `msrv`, `scaling` and `bench`: `just msrv`, `just scaling` with `just differential`, and
+  `just counts`.
 - `vscode`, the extension in `editors/vscode`: `cd editors/vscode && pnpm install --frozen-lockfile
   && pnpm run check && pnpm test && pnpm run build`.
   The job also runs the docs pages' tests (`pnpm --dir scripts/docs-site test`), which build the
@@ -48,23 +51,34 @@ where CI fails.
 - `hook`, `action` and `packaging`, which build the wheels and run the hook and the Action as
   users do.
 
+A pull request that changes only docs, the editors, the playground, the conformance matrix or the
+project's prose runs `lint` and `vscode` alone; the `changes` job in `ci.yml` says which files
+count as code. The `ci-ok` job passes when every other job passed or was skipped.
+
 Other workflows:
 
-- On a pull request: `semver.yml` (`cargo semver-checks`), `fuzz.yml` (30 seconds a target),
-  `coverage.yml` (Codecov) and `codspeed.yml` (benchmarks, only when the crates, Cargo files or
-  SchemaStore fixtures change), and `wheels-check.yml` (the release wheels, built without an
-  upload, only when `Cargo.lock`, a `Cargo.toml`, `.cargo/config.toml`, the maturin config or the
-  wheel matrix in `wheels.yml` changes).
-- Every week: `fuzz.yml` and `mutants.yml` in full. Every Monday: `advisories.yml`, so a new
-  RustSec advisory against `Cargo.lock` fails a run without waiting for a pull request.
+- On every pull request: `semver.yml` (`cargo semver-checks`).
+- On a pull request that touches certain paths:
+  - `fuzz.yml` when the library, the CLI or the fuzz targets change: one job builds every target
+    once and runs each for 30 seconds.
+  - `coverage.yml` (Codecov) when the crates, their tests or the Cargo files change.
+  - `wheels-check.yml` builds the release wheels without an upload when `Cargo.lock`, a
+    `Cargo.toml`, `.cargo/config.toml`, the maturin config or the wheel matrix in `wheels.yml`
+    changes.
+- Every week: `fuzz.yml` and `mutants.yml` in full. Every Monday: `ci.yml`, whose `cargo deny`
+  fails on a new RustSec advisory against `Cargo.lock` without waiting for a pull request.
 - `pages.yml` builds and tests the playground on a pull request that touches it or `docs/`, and
   deploys it from main. It builds `docs/*.md` into the site's `docs/` pages with Starlight in
   `scripts/docs-site` (`pnpm test` there checks every link, every anchor and every inline script's
   hash in the page's policy). On a pull
-  request it also keeps screenshots of the page and three docs pages (`playground/screenshots.sh`:
+  request it also keeps screenshots of the page and three docs pages (`node playground/e2e.mjs --screenshots DIR`:
   desktop and phone, light and dark) as the `playground-screenshots` artifact for 14 days, and a
-  comment on the pull request links the newest one. `just playground [PORT]` does the same build and tests, and serves it at
-  <http://127.0.0.1:8000/jsonvet/>, or at the PORT you pass.
+  comment on the pull request links the newest one. `just playground [PORT]` runs the site and
+  playground tests and checks the WASM build. Then it serves the site at
+  <http://127.0.0.1:8000/jsonvet/>, or at the port you pass. CI optimizes the WASM with `wasm-opt`,
+  stamps assets with the commit SHA and runs the Chrome checks (`playground/e2e.mjs`). To check
+  how many bytes Chrome loads on the first visit to each page, run
+  `node playground/e2e.mjs --page-weight` after building the site with the optimized WASM.
 - A pull request that touches the playground, is open, not a draft and not from a bot or a fork,
   also gets a preview at its own `jsonvet-playground-pr-<number>` Worker on workers.dev (the
   `preview` job in `pages.yml`). `preview-retire.yml` deletes that Worker when the pull request
@@ -85,6 +99,14 @@ fails without it, and a bug fix with a test that reproduces the bug. A change th
 choice in [docs/decisions/](docs/decisions/README.md) brings the evidence its "Revisit if" asks for.
 A pull request over 500 changed lines (generated files excluded) gets a CI warning: split a
 refactor into its own pull request.
+
+## Checking adoption
+
+Run `uv run scripts/adoption.py` with an authenticated GitHub CLI. It groups public code
+search hits by repository and omits forks and this owner's repositories. Open the listed
+files to confirm an install, an integration or a CI run. Package indexes and examples can
+also match. GitHub search misses private and unindexed use, and download counts include
+CI and repeated installs. Neither source counts people.
 
 ## Choosing dependencies
 
@@ -121,18 +143,22 @@ licence and has no RustSec advisory or unmaintained notice. Renovate bumps the p
   `conformance/results/` and the rendered files. CI fails when the report is stale, or when
   `conformance/results/versions.json` disagrees with the pinned parsers. After a pin change, run
   `just matrix-lock` first ([details](conformance/README.md)).
-- **Fuzzing.** `just fuzz check` (or `diff_serde_json`, `diff_json5`, `parse`, `fix`, `config`, `config_file`) runs a target
-  for 20 minutes on a nightly toolchain. A new json5 version in `fuzz/` can need new skips in
+- **Fuzzing.** `just fuzz <target>` runs one target for 20 minutes on a nightly toolchain. The targets are
+  listed in [fuzz/README.md](fuzz/README.md). A new json5 version in `fuzz/` can need new skips in
   `diff_json5`: read its skip list before you call a divergence a jsonvet bug.
 - **Language server.** `cargo nextest run -p jsonvet-cli lsp` runs the in-process tests. The stdio
   test is `lsp_checks_a_document_over_stdio_and_exits_0_after_shutdown` in
   `crates/jsonvet-cli/tests/cli.rs`.
+- **Kani proofs.** With [Kani](https://model-checking.github.io/kani/install-guide.html) set up,
+  run `cargo kani -p jsonvet`. The harnesses check the digit scan, how a string scan classifies
+  each byte and skips a 16-byte block, and the Unicode predicates. Line separator detection
+  covers byte slices through eight bytes.
 - **Mutation testing.** `just mutants` takes over an hour on one CI runner, so `mutants.yml` runs
   it weekly in 64 shards, 15 at a time; its `shards` input reruns only the ones you list. It fails
   when a mutant survives that `.cargo/mutants.toml` does not list. List one there only when it
   changes no behaviour, and say why. On a pull request, `mutants-diff.yml` runs it on the changed
-  lines only, in eight shards; locally, `git diff origin/main... > pr.diff && cargo mutants
-  --in-diff pr.diff` does the same.
+  lines only, in one shard per 25 mutants, at most eight; locally, `git diff origin/main... > pr.diff && cargo mutants
+  --in-diff pr.diff --profile mutants` does the same.
 - **Differential.** `just differential` compares jsonvet with check-json5 1.4.1 on generated
   files. CI runs 5,000 cases with a new seed each run.
 - **Speed claims.** Measure with `just bench` on a quiet machine, and report the median. For a
@@ -146,19 +172,19 @@ licence and has no RustSec advisory or unmaintained notice. Renovate bumps the p
   than 1% over the base branch. Compare two commits with `just counts --save-baseline=base` on one
   and `just counts --baseline=base` on the other. In a Docker container, set
   `GUNGRAUN_ALLOW_ASLR=yes`. `gungraun-runner` must be the gungraun version in `Cargo.lock`.
-- **CodSpeed.** CodSpeed comments each pull request's change in time, peak memory and
-  allocations on the divan benchmarks in each crate's `benches/codspeed.rs`. Its check fails on a
-  slowdown, but it is not a required check, because its path filter would leave docs-only pull
-  requests waiting on it: the `bench` job is the gate. Neither sees wall time, so time a scanner
-  change with `hyperfine -N` as well (decision 0004).
-- **Profiling.** `just profile-files` writes the bench files and 13 large cases to
-  `target/profile-files`: one per scanner path (pretty and minified objects, rows, strings,
-  numbers, deep nesting, JSONC, JSON5, JSON Lines) and canada, citm_catalog and twitter from
-  serde-rs/json-benchmark. `just profile FILE` records call stacks with
-  samply, `just counters FILE` reads the CPU's counters with `perf stat` (instructions per cycle,
-  branch and cache misses) on one CPU, and `just threads` times the small files on 1 to 8 CPUs.
-  `just core=2 compare main` builds `main` in a temporary worktree and prints a table of
-  instructions on the 13 cases, `main` against your working tree; a change under 0.1% is noise.
+  Counts do not measure allocations or wall time. Time scanner changes with `hyperfine -N`
+  (decision 0004).
+- **Profiling.** `just profile-files` writes the bench files and 16 large cases to
+  `target/profile-files`. There is one case per scanner path (pretty and minified objects, rows,
+  strings, numbers, deep nesting, JSONC, JSON5, JSON Lines), plus canada, citm_catalog and twitter
+  from serde-rs/json-benchmark.
+  - `just profile FILE` records call stacks with samply.
+  - `just counters FILE` reads the CPU's counters with `perf stat` (instructions per cycle, branch
+    and cache misses) on one CPU.
+  - `just threads` times the small files on 1 to 8 CPUs.
+  - `just core=2 compare main` builds `main` in a temporary worktree and prints a table of
+    instructions on the 13 cases, `main` against your working tree. A change under 0.1% is noise.
+
   All four use the `profiling` build: release code with line tables and frame pointers. The
   counters need perf access to the hardware, which CI runners and most containers lack, so they
   guide a change; `just counts` still decides it.
@@ -186,7 +212,7 @@ may leave out `{count}`. `build.rs` bundles every file there, so nothing else ch
   a TOML table, and the file is not used. `#` starts a comment. `help` is the whole `--help`
   text, layout included.
 - **Check.** `cargo nextest run -p jsonvet-cli messages` fails on a file that does not parse, an
-  unknown id, or a text with other `{name}`s than its English one. At run time a broken file
+  unknown id, or a text whose `{name}` placeholders differ from the English entry. At run time a broken file
   gives English, with no warning.
 - **Try it.** `LC_ALL=de cargo run -q -p jsonvet-cli -- file.json` shows the text output in German.
   jsonvet reads `LC_ALL`, then `LC_MESSAGES`, then `LANG`, and `pt_BR.UTF-8` takes `pt_BR.toml`,
@@ -205,15 +231,16 @@ A release changes the version in these places, in one commit on a branch:
 1. `version` in the root `Cargo.toml`, and `Cargo.lock` with it
 2. the `=x.y.z` pin on `jsonvet` in `crates/jsonvet-cli/Cargo.toml`
 3. the pin in `setup.py`
-4. `version` and the `jsonvet==` pin in `compat/check-json5/pyproject.toml`
-5. `version` in `editors/vscode/package.json`
-6. `rev: vX.Y.Z` in the hook examples in `README.md`, `docs/usage.md` and `docs/format.md`
-7. in `CHANGELOG.md`, the Unreleased entries moved under a new `## [X.Y.Z] - date` heading, and
+4. `version` in `editors/vscode/package.json`
+5. `rev: vX.Y.Z` in the hook examples in `README.md`, `docs/usage.md` and `docs/format.md`, and the
+   `jsonvet@X.Y.Z` Trunk pin in `docs/usage.md`
+6. in `CHANGELOG.md`, the Unreleased entries moved under a new `## [X.Y.Z] - date` heading, and
    the compare links at the bottom
 
-[cargo-release](https://github.com/crate-ci/cargo-release) makes all of them. It only bumps and
-commits, and refuses to run on `main` ([0011](docs/decisions/0011-release-tooling.md)). Write the
-Unreleased entries first; the release commit only moves them. Every figure in a release's
+[cargo-release](https://github.com/crate-ci/cargo-release) bumps the main workspace and commits the
+changes. It refuses to run on `main`
+([0011](docs/decisions/0011-release-tooling.md)). Write the
+Unreleased entries first so the release commit can move them. Every figure in a release's
 CHANGELOG section compares with the last release.
 
 ```sh
@@ -221,7 +248,7 @@ git fetch && git switch -c release/X.Y.Z origin/main
 cargo release X.Y.Z                       # dry run: shows every change
 SKIP=dco-signoff,check-versions cargo release X.Y.Z --execute   # commits "chore: release X.Y.Z"
 git commit --amend -s --no-edit           # cargo-release cannot sign off
-git push -u origin release/X.Y.Z          # a new minor only: the speed table, from bench.yml
+git push -u origin release/X.Y.Z          # when X.Y changes: refresh the speed table from bench.yml
 gh workflow run bench.yml --ref release/X.Y.Z
 gh run download <run-id> -n speed-table && git apply speed-table.patch
 git commit -s -m "docs: speed figures for X.Y" -- docs/design.md README.md
@@ -241,36 +268,42 @@ The tag is signed, so GitHub shows it as verified and anyone can check it with `
 cargo-release prints a "Publishing" line, but it publishes nothing.
 
 Do not create the GitHub release by hand. The tag runs `release.yml`, which builds, attests and
-publishes everything ([design.md](docs/design.md#publishing)). Each publish job waits for an
-approval: the `pypi` environment twice (the wheels, then `check-json5`) and `crates-io` once. If a
-publish job fails, use "Re-run failed jobs", never "Re-run all jobs". A full re-run builds the
+publishes everything ([design.md](docs/design.md#publishing)). After the `github-release` job
+finishes, download the assets from the draft. Check the archive checksums and verify an archive's
+provenance and SBOM attestations against the release tag
+([verification commands](SECURITY.md#verifying-a-release)).
+
+Then approve the `pypi`, `crates-io`, `vscode-marketplace` and `open-vsx` environments. The last
+two publish the extension.
+
+If a publish job fails, use "Re-run failed jobs", never "Re-run all jobs". A full re-run builds the
 wheels again, so PyPI and the GitHub release could hold different builds.
 
 "Re-run failed jobs" uses the workflow file at the tagged commit, so a fix to a workflow needs a
-new commit and a moved tag. Which way depends on how far the release got:
+new commit. Check both registries before choosing how to release that commit.
 
-- **Nothing is on PyPI yet** (a wheels row, `smoke` or `github-release` failed). Fix main through
+- **Neither PyPI nor crates.io has the version.** Fix main through
   a pull request. Delete the remote tag with `git push origin :refs/tags/vX.Y.Z`, then sign and
   push the tag again on the new release commit, as above. `github-release` replaces a leftover
   draft for the same tag and refuses a published release, so the old draft needs no cleanup.
-- **PyPI already has a file.** Never move the tag. Ship a patch version.
+- **Either registry has published part of the release.** Keep the tag and ship a patch version.
 
 The release pull request changes `Cargo.toml` and `Cargo.lock`, so `wheels-check.yml` builds the
 wheels on it. Look at its `wheels / wheels (...)` checks before you tag. They cannot be required
 checks, because the workflow only runs for some paths.
 
 A pre-release has a `-` in its tag (`v3.1.0-rc.1`). cargo-release bumps only the crates for one.
-Edit the other places by hand, with the PEP 440 form (`3.2.0rc1`) in `setup.py` and the
-compatibility package.
+Edit the other places by hand. Use the PEP 440 form (`4.1.0rc1`) in `setup.py`. The extension
+is not published for a pre-release.
 
-Once the release is published, run `just major`. It moves the major tag (`v3`), which
-`uses: simonvanlierde/jsonvet@v3` follows, to the newest `vX.Y.Z`, so a pre-release or a patch to
-an older minor leaves it alone. The workflow's token cannot move a tag past changes to
+Once the release is published, run `just major`. It creates or updates the alias that
+`uses: simonvanlierde/jsonvet@v4` follows. After 4.0.0, it creates `v4` at that release.
+It selects the newest stable `vX.Y.Z`. The workflow's token cannot move a tag past changes to
 `.github/workflows/`, and one that could would give CI write access to the workflows.
 
 ## Sign off your commits
 
-Every commit in a pull request carries a `Signed-off-by:` line, which says you wrote the change
+Every commit in a pull request has a `Signed-off-by:` line, which says you wrote the change
 or have the right to submit it under the MIT and Apache-2.0 licenses: the
 [Developer Certificate of Origin 1.1](https://developercertificate.org/). `git commit -s` adds
 it. `git rebase --signoff upstream/main` adds it to commits you already made. The `DCO sign-off`

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::parse::{self, Eol, Member, Scan};
 use crate::{Config, Problem, Rule};
@@ -19,17 +20,39 @@ pub struct Fix {
     pub offset: usize,
     /// False for a fix that can change what a file means, such as dropping a duplicate key.
     pub safe: bool,
+    problems: Problems,
     /// This fix's edits against the original text, when applied on its own.
     pub edits: Vec<(Range<usize>, &'static str)>,
 }
 
+/// The problems a fix targets: one offset takes no allocation, which `--fix` on a file of
+/// trailing commas counts. Every fix of one duplicate key shares its list of later copies, so m
+/// copies take O(m) memory, not O(m^2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Problems {
+    One(usize),
+    Many(Arc<[usize]>),
+}
+
 impl Fix {
+    /// The offsets of the problems this fix targets: the problem's own, the closing bracket for a
+    /// trailing comma, and every later copy for a duplicate key. Some can lie past where
+    /// [`check`](crate::check) stops, and problems inside a member the fix drops are not listed.
+    #[must_use]
+    pub fn problems(&self) -> &[usize] {
+        match &self.problems {
+            Problems::One(at) => std::slice::from_ref(at),
+            Problems::Many(all) => all,
+        }
+    }
+
     fn mixed(text: &str, offset: usize, scan: &Scan) -> Option<Self> {
         let target = scan.target?;
         Some(Fix {
             rule: Rule::MixedLineEndings,
             offset,
             safe: true,
+            problems: Problems::One(offset),
             edits: scan
                 .endings
                 .iter()
@@ -62,17 +85,19 @@ pub struct Fixed {
 /// `Err` when nothing is fixed: there is nothing to fix, or the text has a syntax error the fixes
 /// would not remove, and such a text stays as it is. The `Err` holds the problems
 /// [`check`](crate::check) finds in `text`, so the caller need not check it again. That is `None`
-/// when the scan cannot tell them: it reads past a trailing comma that `check` stops at.
+/// if the scan read past a trailing comma that `check` stops at, or if syntax recovery is enabled
+/// and the scan stopped at an error.
 ///
 /// ```
-/// use jsonvet::{report, try_fix, Config, Dialect};
+/// use jsonvet::{check, try_fix, Config, Dialect};
 ///
 /// let config = Config::new(Dialect::Json);
 /// let fixed = try_fix("[1, 2,]", &config, false, None).unwrap();
 /// assert_eq!(fixed.text, "[1, 2]");
 ///
-/// let problems = try_fix("[1,, 2]", &config, false, None).unwrap_err().unwrap();
-/// assert_eq!(report("[1,, 2]", problems, &config).problems().len(), 1);
+/// let text = "[1,, 2]";
+/// assert!(try_fix(text, &config, false, None).unwrap_err().is_none());
+/// assert!(!check(text, &config).passed());
 /// ```
 ///
 /// Public for jsonvet-cli and jsonvet-wasm only and outside the semver contract: it can change in
@@ -88,7 +113,7 @@ pub fn try_fix(
     // Without a trailing comma the scan reads the text as `check` does.
     let same = scan.commas.is_empty();
     if problems.iter().any(|p| p.rule() == Rule::Syntax) {
-        return Err(same.then_some(problems));
+        return Err((same && config.max_syntax_errors == 1).then_some(problems));
     }
     // The file's own line ending, from its first one; JSON Lines knows only LF and CRLF.
     let eol = scan.target.map_or_else(
@@ -107,20 +132,16 @@ pub fn try_fix(
                 } else {
                     Edit::newline(text, eol)
                 };
-                groups.push(Group::new(
-                    problem.rule(),
-                    problem.offset(),
-                    true,
-                    vec![edit],
-                ));
+                groups.push(Group::own(problem.rule(), problem.offset(), edit));
             }
             _ => {}
         }
     }
-    for &comma in &scan.commas {
+    for &(comma, close) in &scan.commas {
         groups.push(Group::new(
             Rule::Syntax,
             comma,
+            Problems::One(close),
             true,
             vec![Edit::delete(comma..comma + 1)],
         ));
@@ -146,6 +167,7 @@ pub fn try_fix(
             rule: group.rule,
             offset: group.offset,
             safe: group.safe,
+            problems: group.problems,
             edits: group
                 .edits
                 .iter()
@@ -248,6 +270,7 @@ impl Edit {
 struct Group {
     rule: Rule,
     offset: usize,
+    problems: Problems,
     safe: bool,
     /// The span from the first edit's start to the last one's end.
     start: usize,
@@ -256,12 +279,18 @@ struct Group {
 }
 
 impl Group {
-    fn new(rule: Rule, offset: usize, safe: bool, edits: Vec<Edit>) -> Self {
+    /// A safe fix for the one problem at `offset`.
+    fn own(rule: Rule, offset: usize, edit: Edit) -> Self {
+        Group::new(rule, offset, Problems::One(offset), true, vec![edit])
+    }
+
+    fn new(rule: Rule, offset: usize, problems: Problems, safe: bool, edits: Vec<Edit>) -> Self {
         let start = edits.iter().map(|e| e.range.start).min().unwrap_or(offset);
         let end = edits.iter().map(|e| e.range.end).max().unwrap_or(offset);
         Group {
             rule,
             offset,
+            problems,
             safe,
             start,
             end,
@@ -294,8 +323,12 @@ fn duplicate_groups(text: &str, problems: &[Problem], scan: &Scan) -> Vec<Group>
     let suppressed = |span: &Range<usize>| {
         let lines = &scan.suppressed;
         let i = lines.partition_point(|line| line.end < span.start);
-        // Ending at the line's first token joins it onto an earlier line.
-        lines.get(i).is_some_and(|line| line.start <= span.end)
+        // Ending at the line's first token, or only a comment before it, joins it onto an
+        // earlier line.
+        lines.get(i).is_some_and(|line| {
+            line.start <= span.end
+                || !text[span.end..line.start].contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+        })
     };
     for (first, later) in copies {
         let dropped = std::iter::once(first).chain(later.iter().copied().take(later.len() - 1));
@@ -314,9 +347,17 @@ fn duplicate_groups(text: &str, problems: &[Problem], scan: &Scan) -> Vec<Group>
         if edits.iter().flat_map(|(_, spans)| spans).any(suppressed) {
             continue;
         }
+        // Dropping the copies fixes every later copy's problem, so each note finds them all.
+        let later: Arc<[usize]> = later.into();
         for (start, [member, comma]) in edits {
             let edits = vec![Edit::delete(member), Edit::delete(comma)];
-            groups.push(Group::new(Rule::DuplicateKey, start, false, edits));
+            groups.push(Group::new(
+                Rule::DuplicateKey,
+                start,
+                Problems::Many(Arc::clone(&later)),
+                false,
+                edits,
+            ));
         }
     }
     groups

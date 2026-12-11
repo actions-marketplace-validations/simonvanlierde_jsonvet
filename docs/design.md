@@ -12,17 +12,15 @@ jsonvet 2.0 replaced check-json5 1.4 (Python) in place, with one hand-written pa
 
 - the verdict for every file in the two dialects 1.4 knows: JSON5 (the default for `.json`,
   `.json5`, `.geojson`, `.jsonld`, `.webmanifest`, `.babelrc` and any other extension) and strict
-  JSON through `--strict`;
+  JSON through `--dialect json:GLOB`;
 - the exit code: 0 when every file passes, 1 when any fails, 2 on a usage error;
-- a duplicate-key report: the position of the repeated key and its JSONPath;
-- `--strict GLOB`, now an alias for `--dialect json:GLOB`, and `--strict '!GLOB'` for
-  `--dialect auto:GLOB`.
+- a duplicate-key report: the position of the repeated key and its JSONPath.
 
 These change, and the CHANGELOG marks them **Breaking**:
 
 - syntax errors use jsonvet's own wording;
 - the output line gains a severity and a rule id;
-- the wheel has no importable Python module, only the commands;
+- the CLI wheel has no importable Python module, only the commands;
 - a line also ends at a lone CR, and in JSON5 at U+2028 and U+2029, so positions after one differ;
 - *since 3.0*, a duplicate-key JSONPath over 256 bytes keeps the segments that fit in 128 bytes at
   each end, with `…` between them, so it is at most 259 bytes;
@@ -57,32 +55,39 @@ are intended, besides the line ends and paths above:
 ## Speed
 
 <!-- speed:start -->
-Median of 40 runs of jsonvet from `uv run scripts/bench.py`, on 4 cores of an EPYC 9V74 under Linux
-(2026-11-15), of 10 for 1.4.1 and of 3 for 1.0.1. Every tool gives the same verdict in every case:
+This [run](https://github.com/simonvanlierde/jsonvet/actions/runs/47007256225) used the unreleased
+jsonvet commit `08b2235`, not the 4.1.1 release binary.
 
-| Case                       | check-json5 1.0.1 | check-json5 1.4.1 | jsonvet 3.5 | Speed-up over 1.4.1 | over 1.0.1 |
-| -------------------------- | ----------------: | ----------------: | ----------: | ------------------: | ---------: |
-| 1,100 config files         |          2,476 ms |             43 ms |      5.6 ms |                  8x |       443x |
-| 2.7 MB JSON                |         13,043 ms |             47 ms |      7.9 ms |                  6x |     1,659x |
-| 2.7 MB JSON, duplicate key |         13,496 ms |            428 ms |     10.8 ms |                 39x |     1,245x |
-| 120 KB JSONC               |            665 ms |             24 ms |      1.6 ms |                 15x |       426x |
-| 1.8 MB JSON5               |         15,343 ms |         15,453 ms |      7.9 ms |              1,965x |     1,951x |
+Median of 40 runs of jsonvet from `uv run scripts/bench.py`, on 4 cores of an EPYC 9V74 under Linux
+(2026-12-03), of 10 for 1.4.1 and of 3 for 1.0.1. Every tool gives the same verdict in every case:
+
+| Case                                 | check-json5 1.0.1 | check-json5 1.4.1 | jsonvet 4.1 | Speed-up over 1.4.1 | over 1.0.1 |
+| ------------------------------------ | ----------------: | ----------------: | ----------: | ------------------: | ---------: |
+| 1,100 config files                   |          3,241 ms |             56 ms |      7.4 ms |                  8x |       439x |
+| 2.7 MB JSON                          |         17,788 ms |             62 ms |     10.5 ms |                  6x |     1,689x |
+| 2.7 MB JSON, duplicate key           |         17,722 ms |            547 ms |     14.5 ms |                 38x |     1,223x |
+| 120 KB JSONC                         |            871 ms |             32 ms |      2.0 ms |                 16x |       427x |
+| 1.8 MB JSON5                         |         20,566 ms |         20,489 ms |     10.0 ms |              2,044x |     2,052x |
+| 1,100 config files, `--format jsonl` |                 - |                 - |      8.7 ms |                   - |          - |
 <!-- speed:end -->
+
+The figures compare tools on the same runner, not different jsonvet releases.
 
 1.4 sent strict JSON and JSONC to Python's C parser, so those were already fast, and everything
 else through pure Python. 1.0.1, the original hook that pre-commit configs pin from GitHub, sent
-every file through pure Python. jsonvet reads each file once with one parser, and checks files on every
-core.
+every file through pure Python. jsonvet uses one parser and checks files on every core. A separate
+pass looks only for more syntax errors after the first one.
 
 A JSON Lines file of 1 MB or more is cut at newlines into parts, one for each core that is free,
 and the parts are checked at once. That is safe because every raw newline ends a record: a JSON
 string must escape it, and JSON Lines has no comments. Each part counts offsets from the start of
-the file and stops at its first syntax error, so the output matches one pass. With `--schema`,
-each line is its own document and the error cap counts per document, so the parts' errors joined
-in order are the ones one pass finds.
+the file and stops at its first syntax error. After joining the parts through the first failing
+record, recovery looks for syntax errors in later records, up to the file's cap. With `--schema`,
+each line is its own document and the schema error cap counts per document. A syntax error in any
+part discards all schema errors from that file.
 
-A speed-up must measure faster with the same output, and at least 5% faster end to end if it
-adds a dependency, `unsafe` or a slower build
+A speed-up must measure faster beyond noise with the same output, and no slower on other cases.
+One that adds a dependency or a slower build must also be worth that cost
 ([0004](decisions/0004-measure-before-adopting-a-speed-up.md)).
 
 ## Dialects
@@ -145,10 +150,12 @@ minified file is not copied whole for each problem on its one line.
 
 ### `--schema`
 
-`schema` is a rule like the others, but it belongs to the CLI: the library knows no schemas. jsonschema
-runs with external references disabled in every build. Only `--schema-catalog` enables HTTPS downloads and a local cache
-([0016](decisions/0016-opt-in-schemastore-catalog.md)). Schemas a project picks stay inside
-it and quote nothing in their errors
+`schema` is a rule like the others, but it belongs to the CLI: the library knows no schemas.
+jsonschema runs with external references disabled in every build. `--schema-catalog` opts into
+HTTPS downloads from SchemaStore ([0016](decisions/0016-opt-in-schemastore-catalog.md)). Your
+own config file can opt into downloads of document `$schema` URLs under specific prefixes
+([0023](decisions/0023-remote-schemas-from-your-own-config.md)). Both use local caches.
+Schemas a project picks by path stay inside it and quote nothing in their errors
 ([0012](decisions/0012-schema-paths-stay-in-the-project.md)).
 
 The library's `parse_with` hands the CLI each value as an event with its byte offset. The CLI
@@ -264,10 +271,11 @@ and Windows, and on the oldest supported Rust (1.88). What each layer is for:
 ## Publishing
 
 A pushed `vX.Y.Z` tag starts `release.yml`, not a published GitHub release, so the release can be
-immutable. The workflow publishes to PyPI and crates.io by trusted publishing, then publishes the
-GitHub release it drafted, with the binary archives, the SBOM and `SHA256SUMS`. The archives hold
-the binaries from the wheels, so PyPI and the GitHub release ship the same bytes. Every file gets
-a build provenance attestation, the binaries an attestation of the SBOM, and the release carries
+immutable. The workflow publishes to PyPI, crates.io, the VS Code Marketplace and Open VSX by
+trusted publishing, with no stored token on any of the four. Then it publishes the GitHub release it drafted, with the binary archives, the SBOM
+and `SHA256SUMS`. The archives hold the binaries from the wheels, so PyPI and the GitHub release
+ship the same bytes. Every file gets
+a build provenance attestation, the binaries an attestation of the SBOM, and the release includes
 both bundles ([SECURITY.md](../SECURITY.md#verifying-a-release)). The release fails when the SBOM
 lists no components. The Linux and macOS binaries are built with `cargo auditable`, so
 `cargo audit bin jsonvet` reads their dependency list from the `.dep-v0` section. maturin has no
@@ -308,14 +316,13 @@ Every version falls in one of five groups, which `.github/renovate.json5` encode
   against. So it can take a crate published that day, and it waits for review.
   - The fuzz crate pins json5 exactly, because `diff_json5` compares with it.
   - ruff is pinned in one place, the `rev` in `.pre-commit-config.yaml`.
-  - `uv_build`, which builds `check-json5`, moves with the uv CI uses.
 - **Bumped quarterly, with a re-run:** the conformance matrix's parsers, pinned exactly with their
   lock files, and its images, pinned by tag and digest. CI's `conformance/run.py --check` fails
   until `results/versions.json` matches the pins, so the pull request cannot merge until someone
   re-runs the matrix.
 - **Fixed:** `check-json5==1.4.1` on Python 3.13 in `scripts/`, the reference for the contract;
   `rust-version = "1.88"`, raised by hand when a dependency or a language feature needs it; and
-  jsonvet's own version in `setup.py` and `compat/`, which cargo-release sets in the release commit
+  jsonvet's own version in `setup.py`, which cargo-release sets in the release commit
   and `scripts/check-versions.py` checks against the tag.
 - **Pinned to the release:** the images and the Rust that build the release wheels, by digest and
   version, so a wheel does not change with an upstream image.

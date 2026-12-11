@@ -5,14 +5,13 @@
 
 The crates' version (Cargo.toml), the VS Code extension's (editors/vscode/package.json), the
 `=x.y.z` pin of the library in the CLI crate, the wheel pin in the hook placeholder (setup.py), the
-check-json5 compatibility package's version and pin (compat/check-json5/pyproject.toml), the `rev:`
-in the hook examples (README.md, docs/usage.md and docs/format.md) and a heading in the CHANGELOG
-must name the same release, or a hook install would pull another version than the tag.
+`rev:` in the hook examples (README.md, docs/usage.md and docs/format.md), the `jsonvet@X.Y.Z`
+Trunk pin in docs/usage.md and a heading in the CHANGELOG must name the same release, or a hook
+install would pull another version than the tag.
 
 The speed table in docs/design.md, which `scripts/bench.py --write` fills in, must name the
 release's minor version (`jsonvet 3.2` for 3.2.x), so each minor release measures again. The
-README's "up to N times faster than check-json5 1.4.1" must name the table's largest speed-up over
-1.4.1, since the README is also the crate's page on crates.io.
+README benchmark summary must match the table.
 
 The minimum supported Rust has three places too: `rust-version` in Cargo.toml, the toolchain of
 ci.yml's msrv job and `cargo +X` in the justfile's msrv recipe.
@@ -20,6 +19,12 @@ ci.yml's msrv job and `cargo +X` in the justfile's msrv recipe.
 The manylinux_2_28 build image's digest and `RELEASE_RUST` are repeated across workflows (the
 image in ci.yml's hook job and wheels.yml, the Rust in ci.yml, wheels.yml and bench.yml), and
 Renovate bumps each copy on its own, so the copies must stay equal.
+
+Every maturin pin (the maturin-action steps of ci.yml, wheels.yml and release.yml) must name one
+version.
+
+README.md is published to crates.io and PyPI, where a relative link breaks, so every link in it
+must be absolute.
 
 action.yml's description must stay under 125 characters, or the release cannot be listed on the
 GitHub Marketplace. The tag fixes it for good, so the check runs before one.
@@ -36,12 +41,19 @@ import sys
 import tomllib
 from pathlib import Path
 
+from bench import readme_summary
+
 # The GitHub Marketplace refuses an action whose description has 125 characters or more.
 MARKETPLACE_ABOUT = 125
 
 ROOT = Path(__file__).resolve().parent.parent
+PUBLISHED_READMES = ["README.md"]  # shown on crates.io and PyPI
 REV_DOCS = ["README.md", "docs/usage.md", "docs/format.md"]  # each shows one hook `rev:`
-PINS = 2  # setup.py and the compatibility package each pin jsonvet once
+
+
+def relative_links(path: Path) -> list[str]:
+    """Markdown link targets in the file that are neither absolute URLs nor in-page anchors."""
+    return [t for t in re.findall(r"\]\(([^)\s]+)", path.read_text()) if not re.match(r"(https?://|mailto:|#)", t)]
 
 
 def pep440(cargo: str) -> str:
@@ -61,21 +73,20 @@ def main() -> int:
     """Print each version and exit 1 when they differ or the CHANGELOG has no heading for it."""
     package = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]
     cargo = package["version"]
-    compat = tomllib.loads((ROOT / "compat" / "check-json5" / "pyproject.toml").read_text())["project"]
-    pins = re.findall(r"jsonvet==([^\"']+)", (ROOT / "setup.py").read_text()) + [
-        dep.split("==")[1] for dep in compat["dependencies"] if dep.startswith("jsonvet==")
-    ]
+    pins = re.findall(r"jsonvet==([^\"']+)", (ROOT / "setup.py").read_text())
     cli = tomllib.loads((ROOT / "crates" / "jsonvet-cli" / "Cargo.toml").read_text())
     cli_pin = cli["dependencies"]["jsonvet"]["version"].removeprefix("=")
     revs_per_doc = {doc: re.findall(r"^\s*rev: v(\S+)\s*$", (ROOT / doc).read_text(), re.MULTILINE) for doc in REV_DOCS}
     revs = [rev for found_revs in revs_per_doc.values() for rev in found_revs]
-    found = {"Cargo.toml": pep440(cargo), "compat version": compat["version"]}
-    found.update({f"pin {i + 1}": pin for i, pin in enumerate(pins)})
+    found = {"Cargo.toml": pep440(cargo), "hook wheel pin": pins[0] if len(pins) == 1 else None}
     found["cli crate pin"] = pep440(cli_pin)
     found["vscode extension"] = pep440(
         json.loads((ROOT / "editors" / "vscode" / "package.json").read_text())["version"]
     )
+    trunk = re.findall(r"jsonvet@(\S+)", (ROOT / "docs/usage.md").read_text())
+    found["usage.md trunk pin"] = pep440(trunk[0]) if len(trunk) == 1 else None
     found.update({f"hook rev {i + 1}": pep440(rev) for i, rev in enumerate(revs)})
+    print(f"{'cargo version':16} {cargo}")  # the tag's form; the rows below are PEP 440
     for where, version in found.items():
         print(f"{where:16} {version}")
     heading = f"## [{cargo}]"
@@ -91,11 +102,10 @@ def main() -> int:
     minor = ".".join(cargo.split("-")[0].split(".")[:2])
     speed = first(r"<!-- speed:start -->.*?\| jsonvet (\S+) +\|", "docs/design.md")
     print(f"{'design.md speed':16} {speed}")
-    table = first(r"<!-- speed:start -->(.*?)<!-- speed:end -->", "docs/design.md") or ""
-    rows = [row.split("|") for row in table.splitlines() if row.startswith("|")][2:]
-    largest = max((row[5].strip() for row in rows), key=lambda up: int(up.rstrip("x").replace(",", "")), default=None)
-    claim = first(r"up to \**([\d,]+)\s+times faster\**\s+than check-json5 1\.4\.1", "README.md")
-    print(f"{'README speed-up':16} {claim}x, table {largest}")
+    table = first(r"<!-- speed:start -->(.*?)<!-- speed:end -->", "docs/design.md")
+    claim = first(r"<!-- speed:start -->\n(.*?)<!-- speed:end -->", "README.md")
+    speed_matches = bool(speed) and table is not None and claim == readme_summary(table.splitlines())
+    print(f"{'README speed':16} {'matches' if speed_matches else 'differs from'} the table")
     workflows = Path(".github/workflows")
     image = r"container: (quay\.io/pypa/manylinux_2_28_x86_64:\S+)"
     shared = {
@@ -106,17 +116,26 @@ def main() -> int:
     }
     for where, copies in shared.items():
         print(f"{where:16} {'equal' if len(set(copies)) == 1 and None not in copies else 'differ'}")
+    maturin = {
+        name: re.findall(r"maturin-version: v(\S+)", (ROOT / workflows / name).read_text())
+        for name in ("ci.yml", "wheels.yml", "release.yml")
+    }
+    maturin_equal = all(maturin.values()) and len({pin for pins in maturin.values() for pin in pins}) == 1
+    print(f"{'maturin pins':16} {'equal' if maturin_equal else 'differ'}")
+    relative = {doc: relative_links(ROOT / doc) for doc in PUBLISHED_READMES}
+    print(f"{'relative links':16} {sum(map(len, relative.values()))}")
     about = first(r"^description: ([^\n]*)", "action.yml") or ""
     print(f"{'action about':16} {len(about)} characters")
     if (
-        len(pins) != PINS
-        or any(len(found_revs) != 1 for found_revs in revs_per_doc.values())
+        any(len(found_revs) != 1 for found_revs in revs_per_doc.values())
         or len(set(found.values())) != 1
         or not has_heading
         or len(set(msrvs.values())) != 1
         or speed != minor
-        or f"{claim}x" != largest
+        or not speed_matches
         or any(len(set(copies)) != 1 or None in copies for copies in shared.values())
+        or not maturin_equal
+        or any(relative.values())
         or not 0 < len(about) < MARKETPLACE_ABOUT
     ):
         print("versions differ", file=sys.stderr)

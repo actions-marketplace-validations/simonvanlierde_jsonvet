@@ -8,34 +8,19 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// A fresh directory for one test, inside the target directory and marked as a repository root
-/// so no config file above it applies.
-fn workdir(files: &[(&str, &str)]) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "fmt-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    for (name, text) in files {
-        let path = dir.join(name);
-        fs::create_dir_all(path.parent().expect("a parent")).expect("create dirs");
-        fs::write(path, text).expect("write file");
-    }
-    fs::create_dir_all(dir.join(".git")).expect("mark the repository root");
-    dir
-}
+mod common;
+
+use common::{read, workdir};
 
 /// Run jsonvet in `dir` with `input` on standard input: exit code, stdout, stderr.
 fn run(dir: &Path, args: &[&str], input: &str) -> (i32, String, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_jsonvet"));
     // Settings from the machine running the tests must not apply. The user config lives in
     // `dir/.config` on every OS: through HOME elsewhere, through APPDATA on Windows.
+    common::clean_env(&mut command);
     command
         .env_remove("XDG_CONFIG_HOME")
         .env("HOME", dir)
@@ -59,10 +44,6 @@ fn run(dir: &Path, args: &[&str], input: &str) -> (i32, String, String) {
         String::from_utf8(out.stdout).expect("UTF-8 output"),
         String::from_utf8(out.stderr).expect("UTF-8 errors"),
     )
-}
-
-fn read(dir: &Path, name: &str) -> String {
-    fs::read_to_string(dir.join(name)).expect("read file")
 }
 
 const UGLY: &str = "{\"a\":[1,2], // c\n\"b\":{\"c\":null}}";
@@ -182,8 +163,9 @@ fn fmt_rewrites_files_in_place_and_leaves_no_temporary_file() {
     assert_eq!(run(&dir, &["fmt", "--check", "."], "").0, 0);
 }
 
+// docs/format.md: list files that need formatting without rewriting them.
 #[test]
-fn check_writes_nothing_and_lists_the_files_that_would_change() {
+fn documented_fmt_check() {
     let dir = workdir(&[
         ("a.json", UGLY),
         ("done.json", PRETTY),
@@ -198,19 +180,20 @@ fn check_writes_nothing_and_lists_the_files_that_would_change() {
         (code, out.as_str(), err.as_str()),
         (1, "a.json\nb.jsonc\n", "")
     );
-    assert_eq!(read(&dir, "a.json"), UGLY);
-    assert_eq!(read(&dir, "b.jsonc"), "[1,2]");
     assert_eq!(
         run(&dir, &["fmt", "--check", "done.json"], ""),
         (0, String::new(), String::new())
     );
     // A directory stands for the files under it.
+    let (code, out, err) = run(&dir, &["fmt", "--check", "."], "");
+    let out = out.replace(std::path::MAIN_SEPARATOR, "/");
     assert_eq!(
-        run(&dir, &["fmt", "--check", "."], "")
-            .1
-            .replace(std::path::MAIN_SEPARATOR, "/"),
-        "./a.json\n./b.jsonc\n"
+        (code, out.as_str(), err.as_str()),
+        (1, "./a.json\n./b.jsonc\n", "")
     );
+    assert_eq!(read(&dir, "a.json"), UGLY);
+    assert_eq!(read(&dir, "b.jsonc"), "[1,2]");
+    assert_eq!(read(&dir, "done.json"), PRETTY);
 }
 
 #[test]
@@ -455,6 +438,14 @@ fn a_bad_format_table_is_a_usage_error() {
         (
             "[format]\nwidht = 80\n",
             "unknown key `widht` (did you mean `width`?) in `format`",
+        ),
+        (
+            "per-file-format = [{ files = \"*.json\", sort-keys = \"yes\" }]",
+            "`format.sort-keys` must be true or false",
+        ),
+        (
+            "[format]\nsort-key = true\n",
+            "unknown key `sort-key` (did you mean `sort-keys`?) in `format`",
         ),
         (
             "[format]\nfill-number = true\n",
@@ -709,6 +700,26 @@ fn an_editorconfig_stops_the_search_only_with_root_set_to_true() {
 }
 
 #[test]
+fn an_editorconfig_section_with_a_path_applies_below_that_path_only() {
+    // A narrow width shows the indent.
+    let dir = workdir(&[(
+        ".editorconfig",
+        "root = true\n[*]\nindent_size = 2\nmax_line_length = 5\n\
+         [src/**.json]\nindent_size = 4\n",
+    )]);
+    let format = |name: &str| {
+        let (code, out, err) = run(&dir, &["fmt", "--stdin-filename", name], "{\"a\":[1]}");
+        assert_eq!((code, err.as_str()), (0, ""), "{name}");
+        out
+    };
+    assert_eq!(
+        format("src/deep/a.json"),
+        "{\n    \"a\": [\n        1\n    ]\n}\n"
+    );
+    assert_eq!(format("lib/a.json"), "{\n  \"a\": [\n    1\n  ]\n}\n");
+}
+
+#[test]
 fn an_editorconfig_section_with_braces_the_wrong_way_round_is_one_glob() {
     let dir = workdir(&[(".editorconfig", "[}x{]\nindent_size = 8\n")]);
     let (code, out, err) = run(&dir, &["fmt", "--stdin-filename", "a.json"], "{\"a\":1}");
@@ -757,4 +768,50 @@ fn fmt_check_passes_on_what_fix_wrote() {
     assert_eq!(read(&dir, "a.jwcc"), "// a\rb\r\n[1, 2]\r\n");
     assert_eq!(run(&dir, &["fmt", "--check", "a.jwcc"], "").0, 0);
     assert_eq!(read(&dir, "a.jwcc"), "// a\rb\r\n[1, 2]\r\n");
+}
+
+#[test]
+fn sort_keys_comes_from_the_format_table_and_check_agrees_with_fmt() {
+    let text = "{\"b\": 1,\n// about a\n\"a\": {\"d\": 2, \"c\": 3}}\n";
+    let sorted = "{\n  // about a\n  \"a\": { \"c\": 3, \"d\": 2 },\n  \"b\": 1\n}\n";
+    let dir = workdir(&[
+        (
+            "jsonvet.toml",
+            "per-file-format = [{ files = \"off.jsonc\", sort-keys = false }]\n\
+             [format]\nsort-keys = true\n",
+        ),
+        ("a.jsonc", text),
+        ("off.jsonc", text),
+    ]);
+    let (code, out, _) = run(&dir, &["fmt", "--check", "a.jsonc", "off.jsonc"], "");
+    assert_eq!((code, out.as_str()), (1, "a.jsonc\noff.jsonc\n"));
+    assert_eq!(run(&dir, &["fmt", "a.jsonc", "off.jsonc"], "").0, 0);
+    assert_eq!(read(&dir, "a.jsonc"), sorted);
+    assert!(read(&dir, "off.jsonc").starts_with("{\n  \"b\": 1,"));
+    assert_eq!(
+        run(&dir, &["fmt", "--check", "a.jsonc", "off.jsonc"], ""),
+        (0, String::new(), String::new())
+    );
+    // A per-file entry turns it on over the default.
+    let dir = workdir(&[(
+        "jsonvet.toml",
+        "per-file-format = [{ files = \"on.jsonc\", sort-keys = true }]\n",
+    )]);
+    let (_, out, _) = run(&dir, &["fmt", "--stdin-filename", "on.jsonc"], text);
+    assert_eq!(out, sorted);
+    let (_, out, _) = run(&dir, &["fmt", "--stdin-filename", "other.jsonc"], text);
+    assert!(out.starts_with("{\n  \"b\": 1,"), "{out}");
+}
+
+#[test]
+fn fix_does_not_sort_keys() {
+    let dir = workdir(&[
+        (
+            "jsonvet.toml",
+            "dialects = [{ files = \"*.json\", dialect = \"json\" }]\n[format]\nsort-keys = true\n",
+        ),
+        ("a.json", "{\"b\": 1, \"a\": 2,}\n"),
+    ]);
+    assert_eq!(run(&dir, &["--fix", "a.json"], "").0, 0);
+    assert_eq!(read(&dir, "a.json"), "{\"b\": 1, \"a\": 2}\n");
 }

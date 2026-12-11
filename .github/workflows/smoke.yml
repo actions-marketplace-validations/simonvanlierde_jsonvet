@@ -2,7 +2,7 @@ name: smoke
 
 # Installs each built wheel and runs it. Called by release.yml, before anything uploads, and by
 # wheels-check.yml, so a wheel that installs but does not run fails on the pull request. It
-# downloads the artifacts of a `wheels.yml` run with `upload: true`; it publishes nothing.
+# downloads the artifacts of a `wheels.yml` run; it publishes nothing.
 on:
   workflow_call:
 
@@ -11,7 +11,7 @@ permissions:
 
 env:
   # The uv release.yml pins; Renovate bumps all of them together.
-  PINNED_UV: "0.13.5"
+  PINNED_UV: "0.13.9"
 
 jobs:
   # Install each wheel a hosted runner can run from what the matrix built, and run it, before
@@ -40,13 +40,12 @@ jobs:
         with:
           name: ${{ matrix.wheel }}
           path: dist/
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.PINNED_UV }}
           enable-cache: false
-      - run: uv build --out-dir compat-dist compat/check-json5
       - shell: bash
-        run: uv run scripts/smoke.py dist/*.whl compat-dist/*.whl
+        run: uv run scripts/smoke.py dist/*.whl
 
   # The musllinux x86-64 wheel in Alpine, whose libc it is built for. Plain pip and sh: the image
   # has no uv, and the wheel has no dependencies.

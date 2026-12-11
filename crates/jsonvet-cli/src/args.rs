@@ -24,12 +24,11 @@ checked.
 
 Options:
       --dialect DIALECT[:GLOB]  Check files matching GLOB (every file, without one) as DIALECT:
-                                json, i-json, jsonc, jwcc, json5, jsonl, or auto for the file
-                                extension's default. Also accepted: ijson, hujson (jwcc),
+                                json, i-json, jsonc, jwcc, json5, jsonl, or auto. Auto uses the
+                                file name and any JSONC modeline. Aliases: ijson, hujson (jwcc),
                                 ndjson and json-lines (jsonl). Repeatable; the last match wins.
                                 Files with any other extension are checked as json5;
                                 extensions match in lower case only.
-      --strict GLOB             Same as --dialect json:GLOB; --strict '!GLOB' means auto:GLOB.
       --error RULE              Report RULE as an error. Repeatable, as are the next two.
       --warn RULE               Report RULE as a warning.
       --ignore RULE             Do not check RULE.
@@ -42,24 +41,32 @@ Options:
                                 standard output, with the problems left on standard error.
       --unsafe-fixes            With --fix, also fix duplicate keys: keep the last of each key
                                 and drop the earlier members, as JSON.parse does.
-      --format FORMAT           Print problems as text (the default), sarif (one SARIF 2.1.0
-                                document, for GitHub code scanning) or json (one JSON document;
-                                docs/usage.md in the repository lists its fields).
+      --format FORMAT           Print problems as text (the default), sarif for code scanning,
+                                json (one document), jsonl (JSON Lines: a record for each
+                                problem and file, then a summary), or gitlab for GitLab
+                                Code Quality.
       --color WHEN              Color text output: auto (the default), always or never. Auto
-                                colors it on a terminal, unless NO_COLOR is set; FORCE_COLOR
-                                colors it anywhere, and FORCE_COLOR=0 or false nowhere. On a
-                                terminal, each problem also shows the line of the file it is
-                                on; elsewhere it stays one line.
+                                colors it on a terminal, unless NO_COLOR is set, CLICOLOR=0
+                                or TERM=dumb. FORCE_COLOR or CLICOLOR_FORCE colors it
+                                anywhere, FORCE_COLOR=0 or false nowhere. CLICOLOR_FORCE=0
+                                does not force it. On a terminal, each problem also shows
+                                the line of the file it is on; elsewhere it stays one line.
       --schema FILE             Check each file against the JSON Schema in FILE, reported
-                                under the rule schema, instead of the schemas setting
-                                or a file's own local $schema. Nothing is fetched. Limits:
-                                docs/usage.md in the repository.
+                                under the rule schema. Overrides the schemas setting and a
+                                file's local $schema or $schema URL.
+                                Limits: docs/usage.md in the repository.
       --schema-catalog          Enable HTTPS SchemaStore lookup by file name as a fallback.
-                                Cache downloads for seven days; default runs stay offline.
+                                Cached downloads stay fresh for seven days.
+      --require-schema-files    Report a local $schema that names no file as a schema error
+                                at its value. Without it, the run prints a note.
       --stdin-filename PATH     Name standard input PATH in the output, and pick its dialect
                                 and settings by PATH. With no FILE, check standard input.
       --config FILE             Read settings from FILE instead of searching for one.
-      --no-config               Do not read a settings file.
+      --no-config               Skip project and personal settings, including remote-schemas.
+                                Does not disable --schema-catalog.
+      --inspect FILE            Show discovery, dialect and schema policy for FILE.
+                                Does not write files or fetch schemas.
+                                Use --inspect=FILE if a file is named --inspect.
       --list-rules              List the rules, with their default severities, and exit.
       --explain RULE            Explain RULE, with an example, and exit.
   -h, --help                    Print this help.
@@ -76,7 +83,8 @@ the next line. unused-suppression reports one that hides nothing.
 Settings come from jsonvet.toml, or [tool.jsonvet] in pyproject.toml: for each file, the nearest
 one in its folder or a parent, up to the repository root (without .git, the working directory).
 With none, jsonvet/jsonvet.toml in $XDG_CONFIG_HOME or ~/.config (%APPDATA% on Windows) applies.
-Options on the command line win.
+Checks also read that file for remote-schemas when a project file applies. Only your own
+settings or --config FILE may opt into $schema URL downloads. Options on the command line win.
 
 jsonvet fmt rewrites the files in place and keeps their comments. With --check it writes
 nothing, lists the files it would change and exits 1 if there are any. Standard input goes to
@@ -87,12 +95,15 @@ type, the safe fixes, and formatting. It takes settings as a check does. docs/ed
 repository shows how to set up an editor.
 
 Exit status: 0 when no file has an error, 1 when one does, 2 for a usage error, such as a
-schema that cannot be read or used. With --fix, the problems left decide.
+schema that cannot be read or used, or when the output cannot be written, as to a full disk.
+With --fix, the problems left decide. `fmt -` with a syntax error writes nothing to standard
+output, while --fix - copies the input there unchanged.
 
 Examples:
   jsonvet .                                  Check every JSON file under the current folder.
   jsonvet --fix --format json config.json    Fix what is safe, then report the rest as JSON.
-  jsonvet --schema app.schema.json app.json  Check app.json against a JSON Schema.";
+  jsonvet --schema app.schema.json app.json  Check app.json against a JSON Schema.
+  jsonvet --inspect app.json                 Show how a check would treat app.json.";
 
 /// Where settings come from besides the command line.
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +114,7 @@ pub(crate) enum ConfigSource {
 }
 
 #[derive(Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "one field for each flag")]
 pub(crate) struct Args {
     /// Set for `jsonvet fmt`: whether `--check` was given.
     pub(crate) fmt: Option<bool>,
@@ -119,6 +131,8 @@ pub(crate) struct Args {
     pub(crate) color: Option<bool>,
     pub(crate) schema: Option<PathBuf>,
     pub(crate) schema_catalog: bool,
+    /// `--require-schema-files`: a local `$schema` that names no file is an error.
+    pub(crate) require_schema_files: bool,
     /// The name standard input goes by, from `--stdin-filename`.
     pub(crate) stdin_filename: Option<OsString>,
 }
@@ -126,6 +140,7 @@ pub(crate) struct Args {
 #[derive(Debug)]
 pub(crate) enum Command {
     Check(Box<Args>),
+    Inspect(OsString, Box<Args>),
     Help,
     Version,
     ListRules,
@@ -140,8 +155,10 @@ fn parse_format(name: &str) -> Result<Format, String> {
         "text" => Ok(Format::Text),
         "sarif" => Ok(Format::Sarif),
         "json" => Ok(Format::Json),
+        "jsonl" => Ok(Format::JsonLines),
+        "gitlab" => Ok(Format::GitLab),
         _ => {
-            let hint = messages::did_you_mean(name, ["text", "sarif", "json"]);
+            let hint = messages::did_you_mean(name, ["text", "sarif", "json", "jsonl", "gitlab"]);
             Err(messages::fill(
                 "error.format",
                 &[("value", &name), ("hint", &hint)],
@@ -174,7 +191,84 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command,
     check(args)
 }
 
+/// Where argument errors go, even if parsing stops before all options are read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ErrorOutput {
+    Text,
+    /// A JSON document, or a JSON Lines summary record with `lines`, on standard output or, with
+    /// `stderr`, standard error.
+    Json {
+        stderr: bool,
+        lines: bool,
+    },
+}
+
+/// Scan with the same tokenizer and file-name rules as `check`. The parser still
+/// validates every argument and decides where output goes once parsing succeeds.
+pub(crate) fn error_output(args: &[OsString]) -> ErrorOutput {
+    let mut parser = lexopt::Parser::from_args(args.iter().cloned());
+    parser.set_short_equals(false);
+    // `Some(true)` for JSON Lines.
+    let mut json = None;
+    let (mut fix, mut stdin, mut named_stdin, mut has_file) = (false, false, false, false);
+    loop {
+        if raw_file(&mut parser).is_some() {
+            has_file = true;
+            continue;
+        }
+        match parser.next() {
+            Ok(Some(Long("format"))) => {
+                // A malformed value leaves the last valid format in effect.
+                let Ok(value) = parser.value() else { continue };
+                match value.to_str() {
+                    Some("json") => json = Some(false),
+                    Some("jsonl") => json = Some(true),
+                    Some("text" | "sarif" | "gitlab") => json = None,
+                    _ => {}
+                }
+            }
+            Ok(Some(Long("fix"))) => fix |= parser.optional_value().is_none(),
+            Ok(Some(Long(
+                "unsafe-fixes"
+                | "no-config"
+                | "list-rules"
+                | "schema-catalog"
+                | "require-schema-files",
+            ))) => {
+                let _ = parser.optional_value();
+            }
+            Ok(Some(Long("stdin-filename"))) => named_stdin |= parser.value().is_ok(),
+            Ok(Some(Long(
+                "dialect" | "error" | "warn" | "ignore" | "max-warnings" | "color" | "config"
+                | "explain" | "schema" | "inspect",
+            ))) => {
+                let _ = parser.value();
+            }
+            Ok(Some(Value(file))) => {
+                stdin |= file == STDIN;
+                has_file = true;
+            }
+            Ok(Some(option)) => {
+                let (file, separator) = option_file(option);
+                has_file |= exists(with_option_rest(&mut parser, file, separator));
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    match json {
+        None => ErrorOutput::Text,
+        Some(lines) => ErrorOutput::Json {
+            stderr: fix && (stdin || named_stdin && !has_file),
+            lines,
+        },
+    }
+}
+
 /// A check or `jsonvet fmt`, or what an option asks for instead.
+#[expect(
+    clippy::too_many_lines,
+    reason = "flag parsing and conflicting modes are kept together"
+)]
 fn check(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     // `fmt` as the first argument is the subcommand; anywhere else it is a file.
     let mut args = args.into_iter().peekable();
@@ -191,6 +285,10 @@ fn check(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut format = Format::Text;
     let (mut color, mut schema) = (None, None);
     let (mut schema_catalog, mut stdin_filename) = (false, None);
+    let mut require_schema_files = false;
+    // Kept until every flag is read, so `--format` can come on either side of them.
+    let (mut list_rules, mut explain) = (false, None);
+    let mut inspect = None;
     loop {
         // lexopt reads a non-UTF-8 argument that starts with `-` lossily. No option has such a
         // name, so it is a file, kept as given. An existing file named like `--dialect=json`
@@ -207,13 +305,6 @@ fn check(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
             Long("dialect") => settings
                 .dialects
                 .push(DialectPattern::parse(&value(&mut parser)?)?),
-            Long("strict") => {
-                let glob = value(&mut parser)?;
-                settings.dialects.push(match glob.strip_prefix('!') {
-                    Some(glob) => DialectPattern::parse(&format!("auto:{glob}"))?,
-                    None => DialectPattern::parse(&format!("json:{glob}"))?,
-                });
-            }
             Long(severity @ ("error" | "warn" | "ignore")) => {
                 let severity = parse_severity(severity)?;
                 let rule = (parse_rule(&value(&mut parser)?)?, severity);
@@ -233,43 +324,67 @@ fn check(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
             Long("color") => color = parse_color(&value(&mut parser)?)?,
             Long("config") => config = ConfigSource::File(PathBuf::from(value(&mut parser)?)),
             Long("no-config") => config = ConfigSource::None,
-            Long("list-rules") => return Ok(Command::ListRules),
+            Long("inspect") => {
+                if inspect.is_some() {
+                    return Err(messages::text("error.inspect-file").to_owned());
+                }
+                inspect = Some(parser.value().map_err(|e| e.to_string())?);
+            }
+            Long("list-rules") => list_rules = true,
             Long("explain") => {
-                return crate::rules::explain(&value(&mut parser)?).map(Command::Explain);
+                explain = Some(crate::rules::explain(&value(&mut parser)?).map(Command::Explain));
             }
             Long("schema") => schema = Some(PathBuf::from(value(&mut parser)?)),
             Long("schema-catalog") => schema_catalog = true,
+            Long("require-schema-files") => require_schema_files = true,
             Long("stdin-filename") => {
                 stdin_filename = Some(parser.value().map_err(|e| e.to_string())?);
             }
             // pre-commit puts file names after the options with no `--`, so an existing file
             // named like `-x.json`, `-h.json` or `--y.json` is a file, not an option.
-            arg => {
-                let (mut file, separator) = match arg {
-                    Short(c) => (OsString::from(format!("-{c}")), ""),
-                    Long(name) => (OsString::from(format!("--{name}")), "="),
-                    Value(file) => {
-                        files.push(file);
-                        continue;
-                    }
-                };
-                let rest = rest(&mut parser);
-                if rest.is_empty() {
-                    match file.to_str() {
-                        Some("-h" | "--help") => return Ok(Command::Help),
-                        Some("-V" | "--version") => return Ok(Command::Version),
-                        _ => {}
-                    }
-                } else {
-                    file.push(separator);
-                    file.push(rest);
+            Value(file) => files.push(file),
+            option => {
+                let (file, separator) = option_file(option);
+                let file = with_option_rest(&mut parser, file, separator);
+                match file.to_str() {
+                    Some("-h" | "--help") => return Ok(Command::Help),
+                    Some("-V" | "--version") => return Ok(Command::Version),
+                    _ => {}
                 }
                 files.push(on_disk(file)?);
             }
         }
     }
+    if let Some(path) = &inspect {
+        if path == STDIN || !files.is_empty() {
+            return Err(messages::text("error.inspect-file").to_owned());
+        }
+        if fix
+            || unsafe_fixes
+            || stdin_filename.is_some()
+            || list_rules
+            || explain.is_some()
+            || format != Format::Text
+            || color.is_some()
+            || max_warnings.is_some()
+            || !settings.rules.is_empty()
+        {
+            return Err(messages::text("error.inspect-options").to_owned());
+        }
+    }
+    if list_rules || explain.is_some() {
+        if format != Format::Text {
+            return Err(messages::fill("error.info-format", &[]));
+        }
+        return match explain {
+            // An unknown rule is a usage error even when `--list-rules` wins.
+            Some(Err(error)) => Err(error),
+            Some(command) if !list_rules => command,
+            _ => Ok(Command::ListRules),
+        };
+    }
     finish_files(&mut files, stdin_filename.is_some(), fix, unsafe_fixes)?;
-    Ok(Command::Check(Box::new(Args {
+    let args = Box::new(Args {
         fmt: fmt.then_some(check_only),
         files,
         settings,
@@ -281,8 +396,13 @@ fn check(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
         color,
         schema,
         schema_catalog,
+        require_schema_files,
         stdin_filename,
-    })))
+    });
+    Ok(match inspect {
+        Some(file) => Command::Inspect(file, args),
+        None => Command::Check(args),
+    })
 }
 
 /// `jsonvet lsp` with the arguments after `lsp`: `--stdio`, which names the transport the
@@ -301,10 +421,12 @@ fn lsp(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
 
 /// The options that are for checking, and an error under `jsonvet fmt`.
 const CHECK_ONLY: &[&str] = &[
+    "inspect",
     "format",
     "color",
     "schema",
     "schema-catalog",
+    "require-schema-files",
     "max-warnings",
     "error",
     "warn",
@@ -317,12 +439,12 @@ fn fmt_option(name: &str) -> String {
     messages::fill("error.fmt-option", &[("option", &name)])
 }
 
-/// The next argument if it can only be a file: not UTF-8, or an existing file named like
-/// `--dialect=json`.
+/// Keep option-like file paths that a check already accepts without `--`.
 fn raw_file(parser: &mut lexopt::Parser) -> Option<OsString> {
     parser.try_raw_args().and_then(|mut raw| {
         raw.next_if(|arg| match arg.to_str() {
             None => true,
+            Some("--inspect") => exists("--inspect"),
             Some(arg) => arg.starts_with("--") && arg.contains('=') && exists(arg),
         })
     })
@@ -376,10 +498,21 @@ fn value(parser: &mut lexopt::Parser) -> Result<String, String> {
         .map_err(|v| messages::fill("error.not-utf8", &[("value", &v.to_string_lossy())]))
 }
 
-/// The rest of the current argument after an unknown option: the remaining letters of
-/// `-dash.json`, or the value of `--name=value`.
-fn rest(parser: &mut lexopt::Parser) -> OsString {
-    parser.optional_value().unwrap_or_default()
+/// Restore the original spelling of an option that might be a file name.
+fn option_file(option: lexopt::Arg<'_>) -> (OsString, &'static str) {
+    match option {
+        Short(c) => (OsString::from(format!("-{c}")), ""),
+        Long(name) => (OsString::from(format!("--{name}")), "="),
+        Value(file) => (file, ""),
+    }
+}
+
+fn with_option_rest(parser: &mut lexopt::Parser, mut file: OsString, separator: &str) -> OsString {
+    if let Some(rest) = parser.optional_value().filter(|rest| !rest.is_empty()) {
+        file.push(separator);
+        file.push(rest);
+    }
+    file
 }
 
 #[cfg(test)]
@@ -388,6 +521,17 @@ mod tests {
 
     use super::{Command, ConfigSource, Format, HELP, RulePattern, parse};
     use jsonvet::{Dialect, Rule, Severity};
+
+    #[test]
+    fn the_format_guide_lists_every_check_only_option() {
+        let guide = include_str!("../../../docs/format.md");
+        for name in super::CHECK_ONLY {
+            assert!(
+                guide.contains(&format!("`--{name}`")),
+                "docs/format.md omits --{name}"
+            );
+        }
+    }
 
     #[test]
     fn help_names_every_rule_and_dialect() {
@@ -427,7 +571,7 @@ mod tests {
             assert_ne!(error, Some(format!("unknown option `{option}`")));
         }
         help.retain(|option| option != "--help" && option != "--version");
-        let docs = options(&block(&usage, "## Options\n\n```text\n", "```"));
+        let docs = options(&block(&usage, "\n## Options\n\n", "\n\n"));
         assert_eq!(help, docs, "options in --help and in docs/usage.md");
     }
 
@@ -519,17 +663,21 @@ mod tests {
         assert_eq!(check(&["x.json"]).format, Format::Text);
         assert_eq!(check(&["--format=text", "x.json"]).format, Format::Text);
         assert_eq!(check(&["--format", "json", "x.json"]).format, Format::Json);
-        assert!(parse(["--format", "jsonl"].iter().map(Into::into)).is_err());
+        assert_eq!(
+            check(&["--format", "jsonl", "x.json"]).format,
+            Format::JsonLines
+        );
+        assert!(parse(["--format", "ndjson"].iter().map(Into::into)).is_err());
         // Value names are case-sensitive, as in clap and ruff, but a wrong case gets a hint.
         assert_eq!(
             parse(["--format", "SARIF"].iter().map(Into::into)).err(),
             Some(
-                "--format takes text, sarif or json, not `SARIF` (did you mean `sarif`?)"
+                "--format takes text, sarif, json, jsonl or gitlab, not `SARIF` (did you mean `sarif`?)"
                     .to_owned()
             )
         );
         assert!(parse(["--error", "nope"].iter().map(Into::into)).is_err());
         assert!(parse(["--dialect", "yaml"].iter().map(Into::into)).is_err());
-        assert!(parse(["--strict"].iter().map(Into::into)).is_err());
+        assert!(parse(["--dialect"].iter().map(Into::into)).is_err());
     }
 }

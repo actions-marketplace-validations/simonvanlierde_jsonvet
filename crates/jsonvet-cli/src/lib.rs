@@ -1,5 +1,6 @@
-//! The jsonvet command line, shared by the `jsonvet` and `check-json5` binaries.
+//! The jsonvet command line.
 
+use std::cell::{Cell, OnceCell};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -10,14 +11,16 @@ use std::sync::{Arc, Mutex};
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use jsonvet::{Dialect, Problem, Report, Severity};
+use jsonvet::{Config, Dialect, Problem, Report, Severity};
 
 mod args;
 mod catalog;
 mod editorconfig;
 mod format;
 mod frame;
+mod gitlab;
 mod glob;
+mod inspect;
 mod json;
 mod lsp;
 mod messages;
@@ -31,7 +34,9 @@ mod write;
 use args::{Command, STDIN};
 use output::{Format, Look, Printer};
 use schema::Schema;
-use schema::select::{Job, Schemas, check_own_schema, jobs, with_schema};
+use schema::select::{
+    Job, OwnSchemaFile, Schemas, SelectedSchema, check_own_schema, jobs, with_schema,
+};
 use settings::{Resolver, Settings};
 use write::write_atomically;
 
@@ -93,19 +98,9 @@ fn run_here() -> ExitCode {
     let annotate = std::env::var_os("GITHUB_ACTIONS").is_some_and(|v| v == "true");
     // Not locked: `jsonvet lsp` writes to it from a thread of its own.
     let stdout = io::stdout();
-    let set = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
-    // NO_COLOR wins over FORCE_COLOR: asking for no color is the safer wish to honour.
-    // FORCE_COLOR=0 and =false ask for no color, as Node and chalk read them.
-    let color = if set("NO_COLOR") {
-        Some(false)
-    } else if set("FORCE_COLOR") {
-        Some(std::env::var_os("FORCE_COLOR").is_none_or(|v| v != "0" && v != "false"))
-    } else {
-        None
-    };
     let terminal = Terminal {
         tty: stdout.is_terminal(),
-        color,
+        color: env_color(|name| std::env::var_os(name)),
     };
     match run_with(
         std::env::args_os().skip(1),
@@ -120,6 +115,25 @@ fn run_here() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// What the environment asks for when `--color` is `auto`, first match wins: `NO_COLOR` set
+/// and non-empty is off, `FORCE_COLOR` (`0` and `false` off, as Node and chalk read them) or
+/// `CLICOLOR_FORCE` (not `0`) is on, `CLICOLOR=0` and `TERM=dumb` are off. `None` leaves it to
+/// the terminal check. Asking for no color beats asking for color, the safer wish to honour.
+fn env_color(get: impl Fn(&str) -> Option<OsString>) -> Option<bool> {
+    let get = |name| get(name).filter(|v| !v.is_empty());
+    if get("NO_COLOR").is_some() {
+        return Some(false);
+    }
+    if let Some(v) = get("FORCE_COLOR") {
+        return Some(v != "0" && v != "false");
+    }
+    if get("CLICOLOR_FORCE").is_some_and(|v| v != "0") {
+        return Some(true);
+    }
+    (get("CLICOLOR").is_some_and(|v| v == "0") || get("TERM").is_some_and(|v| v == "dumb"))
+        .then_some(false)
 }
 
 /// The end of a run: the `line` of counts as text on a terminal (`text`), and as an annotation
@@ -141,16 +155,15 @@ fn print_summary(
     printer.finish()
 }
 
-/// Where output goes, as far as text output's look depends on it. Public only for
-/// `benches/codspeed.rs`; not part of the crate's API.
+/// Where output goes, as far as text output's look depends on it. Public only for the memory
+/// tests; not part of the crate's API.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Terminal {
     /// Standard output is a terminal. A summary and code frames are for people: hooks and CI
     /// read standard output from a pipe and see one line per problem.
     pub tty: bool,
-    /// What the environment asks for when `--color` is `auto`: `Some(false)` for `NO_COLOR`,
-    /// `Some(true)` for `FORCE_COLOR`.
+    /// What the environment asks for when `--color` is `auto`: see `env_color`.
     pub color: Option<bool>,
 }
 
@@ -162,11 +175,40 @@ pub fn check_config_text(path: &Path, text: &str) -> Result<(), String> {
     settings::load_str(path, text, false, None).map(drop)
 }
 
+/// Checks `instance`, named `name`, against the schema text `schema` as `--schema` does, with
+/// no file system: the diagnostics as (offset, is the summary). A schema the limits refuse is
+/// `Err`. Public only for the fuzz target `schema`; not part of the crate's API.
+#[doc(hidden)]
+pub fn check_schema_text(
+    schema: &str,
+    name: &str,
+    instance: &str,
+) -> Result<Vec<(usize, bool)>, String> {
+    let settings = settings::Settings::default();
+    let schemas = schema::select::Schemas::default();
+    let path = Path::new("fuzz-schema.json");
+    let loaded = schemas.get(path, true, |admit| {
+        schema::Schema::load_text(path, schema, &settings, true, admit)
+    })?;
+    schemas.over()?;
+    let config = settings.config_for(name, instance);
+    let (_, found) = loaded.check(instance, &config);
+    Ok(found.into_iter().map(|d| (d.offset, d.summary)).collect())
+}
+
+/// Whether the schema pre-scan skips a document that names a local schema in its `$schema`.
+/// Public only for the fuzz target `prescan`; not part of the crate's API.
+#[doc(hidden)]
+#[must_use]
+pub fn prescan_misses(name: &str, text: &str) -> bool {
+    schema::select::prescan_misses(name, text, &settings::Settings::default())
+}
+
 /// The command, with its inputs passed in: 0 when no file has an error, 1 when one does.
 /// On a terminal, text output ends with a count of the problems. A usage error comes back as
 /// `Err`, which `run` turns into exit status 2; under `--format json` it is printed as a JSON
-/// document and comes back as `Ok(2)`. Public only for `benches/codspeed.rs`, which measures
-/// `--schema` in-process; not part of the crate's API.
+/// document, and under `--format jsonl` as a summary record, and comes back as `Ok(2)`. Public only for the memory tests, which
+/// measure runs in-process; not part of the crate's API.
 #[doc(hidden)]
 pub fn run_with(
     args: impl IntoIterator<Item = OsString>,
@@ -175,20 +217,27 @@ pub fn run_with(
     out: impl Write,
 ) -> Result<u8, String> {
     let args: Vec<OsString> = args.into_iter().collect();
+    let wrote = Cell::new(false);
     // `jsonvet fmt` and `lsp` take no `--format`, so their usage errors stay text.
-    if args.first().is_some_and(|a| a == "fmt" || a == "lsp") || !wants_json(&args) {
-        return run_checked(args, annotate, terminal, out, &mut false);
+    if args.first().is_some_and(|a| a == "fmt" || a == "lsp") {
+        return run_checked(args, annotate, terminal, out, &mut false, &wrote);
     }
-    // A JSON reader gets English, and a document it can parse, from the first byte.
-    messages::english_only(true);
-    let mut stdin_fix = false;
+    let error_output = args::error_output(&args);
+    // A JSON reader gets English, and a document it can parse, from the first byte. Text keeps
+    // the translation for help and usage errors.
+    messages::english_only(matches!(error_output, args::ErrorOutput::Json { .. }));
+    let args::ErrorOutput::Json { stderr, lines } = error_output else {
+        return run_checked(args, annotate, terminal, out, &mut false, &wrote);
+    };
+    let mut stdin_fix = stderr;
     let mut out = Tracked {
         inner: out,
-        wrote: false,
+        wrote: &wrote,
     };
-    match run_checked(args, annotate, terminal, &mut out, &mut stdin_fix) {
+    match run_checked(args, annotate, terminal, &mut out, &mut stdin_fix, &wrote) {
         // NOTE: after output has started, the document is cut off: a second one would not parse.
-        Err(message) if !out.wrote => {
+        // JSON Lines takes one more record at any point.
+        Err(message) if lines || !wrote.get() => {
             let usage_help = messages::text("error.usage")
                 .rsplit("\n\n")
                 .next()
@@ -200,7 +249,11 @@ pub fn run_with(
                     "Fix the file or option the message names, then run again.",
                 ),
             };
-            let document = json::failure(message, help);
+            let document = if lines {
+                json::failure_record(message, help)
+            } else {
+                json::failure(message, help)
+            };
             // With `--fix` on standard input, standard output holds the fixed text.
             let sent = if stdin_fix {
                 io::stderr().write_all(document.as_bytes())
@@ -215,32 +268,15 @@ pub fn run_with(
     }
 }
 
-/// Whether the arguments ask for `--format json`: the last `--format` before any `--` wins, as
-/// the parser has it.
-fn wants_json(args: &[OsString]) -> bool {
-    let mut json = false;
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        if arg == "--" {
-            break;
-        } else if arg == "--format" {
-            json = args.next().is_some_and(|v| v == "json");
-        } else if let Some(value) = arg.to_str().and_then(|a| a.strip_prefix("--format=")) {
-            json = value == "json";
-        }
-    }
-    json
-}
-
 /// A writer that notes whether anything went through it.
-struct Tracked<W> {
+struct Tracked<'a, W> {
     inner: W,
-    wrote: bool,
+    wrote: &'a Cell<bool>,
 }
 
-impl<W: Write> Write for Tracked<W> {
+impl<W: Write> Write for Tracked<'_, W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.wrote |= !buf.is_empty();
+        self.wrote.set(self.wrote.get() || !buf.is_empty());
         self.inner.write(buf)
     }
 
@@ -259,6 +295,7 @@ fn run_checked(
     terminal: Terminal,
     out: impl Write,
     stdin_fix: &mut bool,
+    wrote: &Cell<bool>,
 ) -> Result<u8, String> {
     // Usage errors quote arguments and the schema file, which can hold a newline or an escape.
     let args = match args::parse(args)
@@ -269,19 +306,21 @@ fn run_checked(
         Command::ListRules => return print(out, &rules::list()),
         Command::Explain(text) => return print(out, &text),
         Command::Lsp => return lsp::run(),
+        Command::Inspect(file, args) => return inspect::run(&file, *args, out),
         Command::Check(args) => *args,
     };
     messages::english_only(args.format != Format::Text);
+    // Standard input fixed to standard output leaves only standard error for the problems,
+    // including failures while loading configuration or expanding directories.
+    *stdin_fix = args.fix && args.files.iter().any(|file| file == STDIN);
     let resolver = Arc::new(Mutex::new(Resolver::new(&args.config, args.settings)?));
     let settings_for = |path: &Path| lock(&resolver).for_file(path);
     let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let files = expand(args.files, &resolver, threads)?;
-    // Standard input fixed to standard output leaves only standard error for the problems.
-    *stdin_fix = args.fix && files.iter().any(|file| file == STDIN);
     if let Some(check_only) = args.fmt {
         return format::run(&files, check_only, args.stdin_filename, &resolver, out);
     }
-    let schemas = Schemas::default();
+    let schemas = Schemas::requiring_files(args.require_schema_files);
     let load = |path: &Path, quiet| {
         schemas.get(path, quiet, |admit| {
             Schema::load(path, &*settings_for(path)?, quiet, admit)
@@ -298,18 +337,31 @@ fn run_checked(
             file.to_owned()
         }
     };
+    let gitlab_paths = (args.format == Format::GitLab)
+        .then(|| gitlab::paths(&files, &shown, &lock(&resolver)))
+        .transpose()?;
+    let report_name = |file: &OsStr| {
+        gitlab_paths
+            .as_ref()
+            .and_then(|paths| paths.get(file))
+            .cloned()
+            .unwrap_or_else(|| shown(file))
+    };
     // Every config file, and every schema one names, is read before any file is checked, so a
     // bad one stops the run at once.
     let files = jobs(files, &shown, &settings_for, args.schema.as_deref(), &load)?;
-    let mut catalog = args
-        .schema_catalog
-        .then(catalog::Catalog::new)
-        .transpose()?;
+    let remote = lock(&resolver).remote_schemas()?;
+    let url_marker = (!remote.is_empty()).then_some("$schema");
+    let mut catalog = (args.schema_catalog || url_marker.is_some())
+        .then(|| catalog::Catalog::new(args.schema_catalog, remote));
     let look = look(args.format, args.color, terminal);
     let stdin_fix = *stdin_fix;
     let mut out = out;
-    let mut stderr = io::stderr();
-    // Standard error stands in for standard output's problems when that carries a fixed text.
+    let mut stderr = Tracked {
+        inner: io::stderr(),
+        wrote,
+    };
+    // Standard error stands in for standard output's problems when that has a fixed text.
     let sink: &mut dyn Write = if stdin_fix { &mut stderr } else { &mut out };
     let mut printer = Printer::new(sink, args.format, annotate, look, stdin_fix);
     let mut fixed = FixRun::default();
@@ -328,15 +380,19 @@ fn run_checked(
     let mut ahead = Vec::new();
     let written = loop {
         if rest.is_empty() {
-            let noted = (schemas.missing_notes().into_iter()).try_for_each(|n| printer.note(n));
+            let noted =
+                (schemas.missing_notes().into_iter()).try_for_each(|n| printer.note("note", n));
             let line = (!files.is_empty()).then(|| counts.summary(files.len()));
             let found = counts.errors + counts.warnings > 0;
             break noted
                 .and_then(|()| print_summary(&mut printer, line.as_deref(), terminal.tty, found));
         }
         let shares = shares.get(files.len() - rest.len()..);
-        let with_schema =
-            |job: &Job, text: &str| args.schema_catalog || with_schema(job, &shown(&job.1), text);
+        let with_schema = |job: &Job, text: &str| {
+            args.schema_catalog
+                || with_schema(job, &shown(&job.1), text)
+                || url_marker.is_some_and(|marker| text.contains(marker))
+        };
         let mut texts = take_chunk(&mut ahead, rest, shares, threads, &with_schema);
         let chunk;
         (chunk, rest) = rest.split_at(texts.len());
@@ -355,7 +411,9 @@ fn run_checked(
         let mut selected = None;
         if let Some(catalog) = &mut catalog {
             selected = Some(catalog.select(chunk, &texts, &shown, &schemas)?);
-            if let Err(e) = (catalog.take_notes().into_iter()).try_for_each(|n| printer.note(n)) {
+            if let Err(e) =
+                (catalog.take_notes().into_iter()).try_for_each(|(label, n)| printer.note(label, n))
+            {
                 break Err(e);
             }
         }
@@ -372,28 +430,55 @@ fn run_checked(
                 text.as_deref().map(|text| match schema {
                     Some(schema) => check(&name, text, settings, Some(schema), parts, None),
                     None if *with => {
-                        check_own_schema(&name, text, settings, &schemas, &root, &load, parts)
+                        check_own_schema(
+                            &name,
+                            text,
+                            settings,
+                            &schemas,
+                            &root,
+                            &|path| load(path, true),
+                            parts,
+                        )
+                        .0
                     }
                     None => check(&name, text, settings, None, parts, known.as_deref()),
                 })
             },
         );
         schemas.over().map_err(|e| output::printable(&e))?;
-        let outcome = print_checked(chunk, checked, &shown, &mut printer, &mut counts);
+        let outcome = print_checked(chunk, checked, &report_name, &mut printer, &mut counts);
         if outcome.is_err() {
             break outcome;
         }
     };
-    // A JSON or SARIF report on standard error is all of it, so the count stays out.
+    let notes = printer.take_notes();
+    // A structured report on standard error takes the place of the count.
     let count = !stdin_fix || args.format == Format::Text;
     // The fixed text goes out even when the problems could not be written.
     let finished = fixed.finish(count, &mut out);
     let written = written.and(finished);
-    conclude(written, &counts, args.max_warnings)
+    let code = conclude(written, &counts, args.max_warnings)?;
+    // The JSON Lines summary comes last, once the exit code is known; on an error, `run_with`
+    // writes the failure summary instead.
+    if args.format == Format::JsonLines {
+        let counts = (files.len(), counts.files, counts.errors, counts.warnings);
+        let record = json::summary_record(counts, code, &notes);
+        let sink: &mut dyn Write = if stdin_fix { &mut stderr } else { &mut out };
+        let sent = sink
+            .write_all(record.as_bytes())
+            .and_then(|()| sink.flush());
+        // A closed pipe keeps the verdict, as in `conclude`.
+        if let Err(e) = sent
+            && e.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(messages::fill("error.write", &[("error", &e)]));
+        }
+    }
+    Ok(code)
 }
 
 /// A file's report and its schema errors.
-type Checked<'t> = (Report<'t>, Vec<(usize, String, bool)>);
+type Checked<'t> = (Report<'t>, Vec<schema::Diagnostic>);
 
 /// Print what checking the files of `chunk` found, in order: the problems of each, or why it
 /// could not be read.
@@ -407,15 +492,20 @@ fn print_checked(
     chunk
         .iter()
         .zip(checked)
-        .try_for_each(|((_, file), checked)| match checked {
-            Ok((report, schema_errors)) => {
-                print_file(&shown(file), &report, &schema_errors, printer, counts)
+        .try_for_each(|((_, file), checked)| {
+            printer.begin_file();
+            let file = &shown(file);
+            match checked {
+                Ok((report, schema_errors)) => {
+                    print_file(file, &report, &schema_errors, printer, counts)?;
+                }
+                Err(message) => {
+                    counts.errors += 1;
+                    counts.files += 1;
+                    printer.unreadable(file, message)?;
+                }
             }
-            Err(message) => {
-                counts.errors += 1;
-                counts.files += 1;
-                printer.unreadable(&shown(file), message)
-            }
+            printer.end_file(file)
         })
 }
 
@@ -433,8 +523,13 @@ fn conclude(
         }
         _ => {}
     }
+    Ok(verdict(counts, max_warnings))
+}
+
+/// 1 for an error, or for more warnings than `max_warnings` allows, and 0 otherwise.
+fn verdict(counts: &Counts, max_warnings: Option<usize>) -> u8 {
     let too_many_warnings = max_warnings.is_some_and(|max| counts.warnings > max);
-    Ok(u8::from(counts.errors > 0 || too_many_warnings))
+    u8::from(counts.errors > 0 || too_many_warnings)
 }
 
 /// The texts of the first of `files`, read on up to `threads` threads until their [`weight`]s
@@ -581,7 +676,7 @@ fn expand(
             None => distinct = false,
         }
         let global = global.get_or_insert_with(|| Arc::new(Gitignore::global().0));
-        walk(&arg, above, global, resolver, &mut files)?;
+        walk(&arg, above, global, resolver, &mut files, None)?;
         ids.resize(files.len(), None);
         files[start..].sort_unstable();
     }
@@ -597,6 +692,21 @@ fn expand(
     Ok(unique(files, ids, threads))
 }
 
+/// For inspection, walk only the path and its ancestors, recording the first reason it is skipped.
+#[derive(Clone)]
+struct WalkTarget {
+    path: PathBuf,
+    skipped: Arc<Mutex<Option<String>>>,
+}
+
+impl WalkTarget {
+    fn record(&self, path: &Path, id: &str) {
+        let path = output::printable(&path.display().to_string());
+        let reason = messages::text(id);
+        *lock(&self.skipped) = Some(format!("{path}: {reason}"));
+    }
+}
+
 /// Add to `files` the files under the folder `arg` that jsonvet checks by default, in the order
 /// the walk finds them. `above` is the folder as a canonical path, if it has one, and `global`
 /// the rules of the user's global git ignore file.
@@ -606,6 +716,7 @@ fn walk(
     global: &Arc<Gitignore>,
     resolver: &Arc<Mutex<Resolver>>,
     files: &mut Vec<OsString>,
+    target: Option<WalkTarget>,
 ) -> Result<(), String> {
     let global = Arc::clone(global);
     // The rules of the folders above the walk, from `/` down, then of the walk's own.
@@ -626,7 +737,7 @@ fn walk(
     folders.insert(root.clone(), rules);
     let folders = Mutex::new(folders);
     let skipped = Arc::new(Mutex::new(None));
-    let skip = Arc::clone(&skipped);
+    let walk_errors = Arc::clone(&skipped);
     // The filter must own what it reads.
     let resolver = Arc::clone(resolver);
     // A config file that cannot be read excludes nothing here: the run reports it when it
@@ -636,7 +747,27 @@ fn walk(
         .standard_filters(false)
         .filter_entry(move |entry| {
             let path = entry.path();
-            let dir = entry.file_type().is_some_and(|t| t.is_dir());
+            if target
+                .as_ref()
+                .is_some_and(|target| !target.path.starts_with(path))
+            {
+                return false;
+            }
+            let skip = |reason| {
+                if let Some(target) = &target {
+                    target.record(path, reason);
+                }
+                false
+            };
+            let kind = entry.file_type();
+            let dir = kind.is_some_and(|t| t.is_dir());
+            if target.is_some() && kind.is_some_and(|t| t.is_symlink()) {
+                return skip("inspect.symlink");
+            }
+            // A name alone rules a file out, before any ignore rule or setting is looked up.
+            if !dir && Dialect::for_path(path).is_none() {
+                return skip("inspect.name");
+            }
             let mut folders = folders
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -649,12 +780,15 @@ fn walk(
                 let absolute = || absolute.join(path.strip_prefix(&root).unwrap_or(path));
                 rules.matched(path, dir, absolute, &global)
             });
-            if matched.is_ignore() || (matched.is_none() && hidden(entry)) {
-                return false;
+            if matched.is_ignore() {
+                return skip("inspect.ignored");
+            }
+            if matched.is_none() && hidden(entry) {
+                return skip("inspect.hidden");
             }
             let settings = lock(&resolver).for_file(path);
             if settings.is_ok_and(|settings| settings.excluded(path)) {
-                return false;
+                return skip("inspect.config-exclude");
             }
             if dir {
                 match folder_rules(rules.as_ref(), path, false) {
@@ -663,7 +797,8 @@ fn walk(
                     }
                     Err(problem) => {
                         // A poisoned lock still holds the message.
-                        skip.lock()
+                        walk_errors
+                            .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .get_or_insert(problem);
                         return false;
@@ -676,9 +811,9 @@ fn walk(
     for entry in walk {
         let entry = entry
             .map_err(|e| output::printable(&messages::fill("error.walk", &[("error", &e)])))?;
-        if entry.file_type().is_some_and(|t| t.is_file())
-            && Dialect::for_path(entry.path()).is_some()
-        {
+        // The filter has ruled out the names jsonvet does not check; the folder itself, the only
+        // entry the filter does not see, is no file.
+        if entry.file_type().is_some_and(|t| t.is_file()) {
             files.push(entry.into_path().into_os_string());
         }
     }
@@ -741,8 +876,8 @@ fn unique(files: Vec<OsString>, ids: Vec<Option<Identity>>, threads: usize) -> V
 }
 
 /// The resolver, even if a panic elsewhere left its lock poisoned: it holds only a cache.
-fn lock(resolver: &Mutex<Resolver>) -> std::sync::MutexGuard<'_, Resolver> {
-    resolver
+fn lock<T>(cache: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -806,7 +941,7 @@ fn fix_chunk(
         |(((settings, _), file), (text, _))| {
             let text = text.as_ref().ok()?;
             let name = shown(file);
-            let config = settings.config_for(&name.to_string_lossy());
+            let config = settings.config_for(&name.to_string_lossy(), text);
             let fixed = match jsonvet::try_fix(text, &config, unsafe_fixes, None) {
                 Ok(fixed) => fixed,
                 Err(problems) => return Some(Err(problems)),
@@ -823,11 +958,16 @@ fn fix_chunk(
     let mut known = Vec::with_capacity(done.len());
     for (((_, file), entry), done) in chunk.iter().zip(texts.iter_mut()).zip(done) {
         // The scan's problems stand for the check only while the text is unchanged.
-        known.push(match &done {
-            Some(Err(problems)) => problems.clone(),
-            _ => None,
-        });
-        let done = done.and_then(Result::ok);
+        let done = match done {
+            Some(Err(problems)) => {
+                known.push(problems);
+                None
+            }
+            done => {
+                known.push(None);
+                done.and_then(Result::ok)
+            }
+        };
         match done {
             Some((fixed, Ok(()))) => {
                 run.problems += fixed.fixes.len();
@@ -927,7 +1067,14 @@ fn parallel<T: Sync, U: Send>(
         }
         done
     });
-    done.sort_unstable_by_key(|&(i, _)| i);
+    // The items done are the first `done.len()`, each once, so a swap puts each result in its
+    // place: no sort, which moved the results around n log n times.
+    for at in 0..done.len() {
+        while done[at].0 != at {
+            let to = done[at].0;
+            done.swap(at, to);
+        }
+    }
     done.into_iter().map(|(_, result)| result).collect()
 }
 
@@ -947,8 +1094,8 @@ fn check<'t>(
     schema: Option<&Schema>,
     parts: usize,
     known: Option<&[Problem]>,
-) -> (Report<'t>, Vec<(usize, String, bool)>) {
-    let config = settings.config_for(name);
+) -> Checked<'t> {
+    let config = settings.config_for(name, text);
     let ranges = split(text, config.dialect(), parts);
     if ranges.len() > 1 {
         // Each line is a document of its own, and the error cap counts per document, so each
@@ -990,18 +1137,64 @@ fn check<'t>(
     }
 }
 
-/// Check `text` as a run checks the file at `path`: with its settings and its schema, if any.
+/// The schema and dialect the editor uses for the current text.
+struct EditorSchema {
+    config: Config,
+    source: EditorSource,
+}
+
+enum EditorSource {
+    Ready(schema::assistance::Assistance),
+    Deferred {
+        file: OwnSchemaFile,
+        settings: Arc<Settings>,
+        schema: OnceCell<Option<schema::assistance::Assistance>>,
+    },
+}
+
+impl EditorSchema {
+    fn assistance(&self) -> Option<&schema::assistance::Assistance> {
+        match &self.source {
+            EditorSource::Ready(schema) => Some(schema),
+            EditorSource::Deferred {
+                file,
+                settings,
+                schema,
+            } => schema
+                .get_or_init(|| {
+                    // The watched path may have changed since we selected it.
+                    if !file.exists().ok()? {
+                        return None;
+                    }
+                    let path = file.path();
+                    Schemas::default()
+                        .get(&path, true, |admit| {
+                            Schema::load(&path, settings, true, admit)
+                        })
+                        .ok()
+                        .map(|schema| schema.assistance())
+                })
+                .as_ref(),
+        }
+    }
+}
+
+/// Check `text` as a run checks the file at `path`, and keep the schema for editor requests.
 /// `Err` is what ends such a run: a config file or schema that cannot be used.
 /// `on_schema` receives local schema dependencies, including missing ones and failed loads.
+/// A `$schema` URL under a `remote-schemas` prefix is never downloaded here: its cached copy is
+/// used, and `on_remote` receives the selected URL and whether its cached copy is fresh.
 fn check_file<'t>(
     path: &Path,
     text: &'t str,
-    resolver: Resolver,
+    mut resolver: Resolver,
     on_schema: &impl Fn(&Path),
-) -> Result<Checked<'t>, String> {
+    on_remote: impl FnOnce(String, bool),
+) -> Result<(Checked<'t>, Option<EditorSchema>), String> {
+    let remote = resolver.remote_schemas()?;
     let resolver = Mutex::new(resolver);
     let settings_for = |path: &Path| lock(&resolver).for_file(path);
-    let schemas = Schemas::default();
+    let schemas = Schemas::for_editor();
     let load = |path: &Path, quiet| {
         on_schema(path);
         schemas.get(path, quiet, |admit| {
@@ -1021,16 +1214,52 @@ fn check_file<'t>(
         return Err(String::new());
     };
     let name = path.to_string_lossy();
-    let checked = match schema {
-        Some(schema) => check(&name, text, settings, Some(schema), 1, None),
-        None if with_schema(job, path.as_os_str(), text) => {
-            check_own_schema(&name, text, settings, &schemas, &root, &load, 1)
-        }
-        None => check(&name, text, settings, None, 1, None),
+    let remote = (!remote.is_empty() && schema.is_none())
+        .then(|| schema::select::editor_schema_url(&name, text, settings))
+        .flatten()
+        .filter(|url| catalog::remote_allowed(&remote, url).is_ok())
+        .and_then(|url| {
+            let cached = catalog::cached_remote(&remote, &url, &schemas);
+            on_remote(url, matches!(&cached, Some((Ok(_), true))));
+            cached?.0.ok()
+        });
+    let (checked, selected) = match schema.as_ref().or(remote.as_ref()) {
+        Some(schema) => (
+            check(&name, text, settings, Some(schema), 1, None),
+            Some(SelectedSchema::Ready(Arc::clone(schema))),
+        ),
+        None if with_schema(job, path.as_os_str(), text) => check_own_schema(
+            &name,
+            text,
+            settings,
+            &schemas,
+            &root,
+            &|path| load(path, true),
+            1,
+        ),
+        None => (check(&name, text, settings, None, 1, None), None),
     };
     schemas.observe_missing(on_schema);
     schemas.over()?;
-    Ok(checked)
+    let editor = selected.and_then(|selected| {
+        let source = match selected {
+            SelectedSchema::Ready(schema) => EditorSource::Ready(schema.assistance()),
+            SelectedSchema::Deferred(file) => {
+                let path = file.path();
+                on_schema(&path);
+                EditorSource::Deferred {
+                    file,
+                    settings: settings_for(&path).ok()?,
+                    schema: OnceCell::new(),
+                }
+            }
+        };
+        Some(EditorSchema {
+            config: settings.config_for(&name, text),
+            source,
+        })
+    });
+    Ok((checked, editor))
 }
 
 /// How text output looks: code frames on a terminal and lines otherwise, so tools reading a pipe
@@ -1049,7 +1278,7 @@ fn look(format: Format, color: Option<bool>, terminal: Terminal) -> Look {
 fn print_file(
     file: &OsStr,
     report: &Report<'_>,
-    schema_errors: &[(usize, String, bool)],
+    schema_errors: &[schema::Diagnostic],
     printer: &mut Printer<impl Write>,
     counts: &mut Counts,
 ) -> io::Result<()> {
@@ -1062,9 +1291,9 @@ fn print_file(
         }
         printer.problem(file, report, problem)?;
     }
-    for (offset, message, summary) in schema_errors {
-        counts.errors += usize::from(!summary);
-        printer.schema_error(file, report, *offset, message, *summary)?;
+    for finding in schema_errors {
+        counts.errors += usize::from(!finding.summary);
+        printer.schema_error(file, report, finding)?;
     }
     counts.files += usize::from(counts.errors + counts.warnings > before);
     Ok(())
@@ -1074,7 +1303,7 @@ fn print_file(
 /// type is checked on the open file, not the path, so a path swapped for a FIFO or a device after
 /// a check is still refused, and on Unix opening a FIFO does not wait for a writer.
 fn open_regular(path: &Path) -> io::Result<Option<(std::fs::File, u64)>> {
-    // shortcut: elsewhere the path is checked before the open, which a swap can race; Windows
+    // NOTE: elsewhere the path is checked before the open, which a swap can race; Windows
     // has no FIFO to swap in at a file path.
     #[cfg(not(unix))]
     if !std::fs::metadata(path)?.is_file() {
@@ -1404,12 +1633,88 @@ mod tests {
         }
     }
 
+    /// A JSON Lines summary that cannot be written fails the run, unless the reader has gone:
+    /// a closed pipe keeps the verdict.
+    #[test]
+    fn a_json_lines_summary_that_cannot_be_written() {
+        struct NoSummary(std::io::ErrorKind);
+        impl std::io::Write for NoSummary {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if buf.windows(16).any(|w| w == br#""type":"summary""#) {
+                    return Err(self.0.into());
+                }
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("jsonvet-no-summary-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let dup = dir.join("dup.json");
+        std::fs::write(&dup, "{\"a\": 1, \"a\": 2}").expect("write");
+        let run = |kind| {
+            let args = ["--no-config", "--format", "jsonl"]
+                .map(std::ffi::OsString::from)
+                .into_iter()
+                .chain([dup.clone().into_os_string()]);
+            super::run_with(args, false, super::Terminal::default(), NoSummary(kind))
+        };
+        let broken = run(std::io::ErrorKind::BrokenPipe);
+        let full = run(std::io::ErrorKind::StorageFull);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(broken, Ok(1));
+        assert!(
+            full.as_ref()
+                .is_err_and(|e| e.starts_with("cannot write output")),
+            "{full:?}"
+        );
+    }
+
+    #[test]
+    fn a_format_report_that_cannot_be_written() {
+        struct Gone(std::io::ErrorKind);
+        impl std::io::Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("jsonvet-fmt-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let file = dir.join("loose.json");
+        std::fs::write(&file, "{\"a\":1}").expect("write");
+        let run = |kind| {
+            let args = ["fmt", "--no-config", "--check"]
+                .map(std::ffi::OsString::from)
+                .into_iter()
+                .chain([file.clone().into_os_string()]);
+            super::run_with(args, false, super::Terminal::default(), Gone(kind))
+        };
+        let broken = run(std::io::ErrorKind::BrokenPipe);
+        let full = run(std::io::ErrorKind::StorageFull);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(broken, Ok(1));
+        assert!(
+            full.as_ref()
+                .is_err_and(|e| e.starts_with("cannot write output")),
+            "{full:?}"
+        );
+    }
+
     #[test]
     fn the_last_format_before_a_double_dash_decides() {
-        let json =
-            |args: &[&str]| super::wants_json(&args.iter().map(Into::into).collect::<Vec<_>>());
+        let json = |args: &[&str]| {
+            super::args::error_output(&args.iter().map(Into::into).collect::<Vec<_>>())
+                != super::args::ErrorOutput::Text
+        };
         assert!(json(&["--format", "json"]));
         assert!(json(&["--format=json", "a.json"]));
+        assert!(json(&["--format=jsonl", "a.json"]));
         assert!(!json(&["--format", "json", "--format=text"]));
         assert!(json(&["--format=text", "--format", "json"]));
         assert!(!json(&["--", "--format=json"]));
@@ -1420,7 +1725,7 @@ mod tests {
     #[test]
     fn an_error_after_output_has_started_adds_no_document() {
         let dir = std::env::temp_dir().join(format!("jsonvet-cutoff-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        std::fs::create_dir(&dir).expect("an exclusive temporary directory");
         let file = dir.join("bad.json");
         std::fs::write(&file, "[1,").expect("write");
         let mut probe = Probe::default();
@@ -1472,6 +1777,44 @@ mod tests {
     }
 
     #[test]
+    fn an_editor_check_reports_the_selected_remote_schema_even_when_missing() {
+        use crate::args::ConfigSource;
+        use crate::settings::Resolver;
+
+        let (dir, _) = any_schema("remote-queue");
+        let file = dir.join("a.json");
+        let config = dir.join("jsonvet.toml");
+        let prefix = format!("https://example.test/{}/", std::process::id());
+        let url = format!("{prefix}s.json");
+        let allowed = format!("remote-schemas = [\"{prefix}\"]\n");
+        let overridden =
+            format!("{allowed}schemas = [{{ files = \"*.json\", schema = \"s.json\" }}]\n");
+        for (settings, target, selected) in [
+            ("", url.as_str(), false),
+            (&allowed, "https://elsewhere.test/s.json", false),
+            (&allowed, &url, true),
+            (&overridden, &url, false),
+        ] {
+            std::fs::write(&config, settings).expect("config");
+            let resolver = Resolver::rooted(
+                &dir,
+                &ConfigSource::File(config.clone()),
+                Settings::default(),
+            )
+            .expect("resolver");
+            let text = format!(r#"{{"$schema":"{target}"}}"#);
+            let mut observed = None;
+            super::check_file(&file, &text, resolver, &|_| {}, |url, fresh| {
+                assert!(!fresh, "the URL has no cached copy");
+                observed = Some(url);
+            })
+            .expect("file check");
+            assert_eq!(observed.as_deref(), selected.then_some(target));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn config_text_reports_a_bad_file() {
         let path = std::path::Path::new("/nonexistent/jsonvet.toml");
         assert_eq!(super::check_config_text(path, "rules = {}"), Ok(()));
@@ -1480,6 +1823,20 @@ mod tests {
             message.starts_with("/nonexistent/jsonvet.toml:1:"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn schema_text_reports_where_an_instance_fails() {
+        let schema = r#"{"properties": {"a": {"type": "string"}}}"#;
+        assert_eq!(
+            super::check_schema_text(schema, "x.json", r#"{"a": "b"}"#),
+            Ok(vec![])
+        );
+        assert_eq!(
+            super::check_schema_text(schema, "x.json", r#"{"a": 1}"#),
+            Ok(vec![(6, false)])
+        );
+        assert!(super::check_schema_text("[", "x.json", "{}").is_err());
     }
 
     #[test]
@@ -1567,20 +1924,50 @@ mod tests {
         let settings = Settings::default();
         let schema = Schema::load(&path, &settings, false, |_| Ok(())).expect("a schema");
         let _ = std::fs::remove_dir_all(&dir);
-        for text in &texts {
+        for (i, text) in texts.iter().enumerate() {
             for schema in [None, Some(&schema)] {
                 let (whole, whole_errors) = check("x.jsonl", text, &settings, schema, 1, None);
                 let (split, split_errors) = check("x.jsonl", text, &settings, schema, 8, None);
                 assert_ne!(whole.problems(), &[]);
                 assert_eq!(split.problems(), whole.problems());
                 assert_eq!(split_errors, whole_errors);
+                if i > 0 {
+                    assert!(
+                        whole
+                            .problems()
+                            .iter()
+                            .any(|p| p.rule() == jsonvet::Rule::Syntax)
+                    );
+                    assert_eq!(split_errors, [] as [crate::schema::Diagnostic; 0]);
+                }
             }
         }
         let (_, errors) = check("x.jsonl", &texts[0], &settings, Some(&schema), 8, None);
         // 570 strings, 100 and a summary for each wide line, and one for each line not checked.
         assert_eq!(errors.len(), 570 + 4 * 101 + 8);
-        let unchecked = errors.iter().filter(|(_, m, _)| m.contains("not checked"));
+        let unchecked = errors
+            .iter()
+            .filter(|finding| finding.message.contains("not checked"));
         assert_eq!(unchecked.count(), 8);
+
+        // The first failing part was checked at the schema's depth limit, not the CLI default.
+        let text = format!(
+            "{{\"a\":\"bad\"}}\n?\n\"{}\"\n{deep}?\n",
+            "x".repeat(SPLIT_BYTES)
+        );
+        let config = jsonvet::Config::new(Dialect::JsonLines).max_syntax_errors(100);
+        let ranges = split(&text, Dialect::JsonLines, 8);
+        assert!(ranges.len() > 1);
+        let (whole, errors) = schema.check(&text, &config);
+        assert_eq!(errors, [] as [crate::schema::Diagnostic; 0]);
+        assert_eq!(whole.problems().len(), 3);
+        let lines = ranges
+            .into_iter()
+            .map(|range| schema.check_lines(&text, range, &config).0)
+            .collect();
+        let (joined, failed) = jsonvet::join_lines(&text, lines);
+        assert!(failed);
+        assert_eq!(joined.problems(), whole.problems());
     }
 
     #[test]
@@ -1645,6 +2032,26 @@ mod tests {
     }
 
     #[test]
+    fn local_schema_files_count_toward_the_chunk_after_they_are_read() {
+        let job: Job = ((Arc::new(Settings::default()), None), "a.json".into());
+        let rest = [job.clone(), job.clone(), job];
+        let text = format!(
+            r#"{{"$schema":"s.json"}}{}"#,
+            " ".repeat(CHUNK_BYTES / (2 * SCHEMA_BYTES))
+        );
+        let with_schema = |job: &Job, text: &str| super::with_schema(job, &job.1, text);
+        // Parallel readers can finish more files than one chunk can check.
+        let mut ahead = rest
+            .iter()
+            .map(|job| (Ok(text.clone()), with_schema(job, &text)))
+            .collect();
+
+        let taken = take_chunk(&mut ahead, &rest, None, 1, &with_schema);
+        assert_eq!(taken.len(), 2);
+        assert_eq!(ahead.len(), 1);
+    }
+
+    #[test]
     fn a_file_counts_its_size_twenty_times_with_a_schema() {
         let dir = std::env::temp_dir().join(format!("jsonvet-share-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a temp dir");
@@ -1657,6 +2064,55 @@ mod tests {
         assert_eq!(schema_share(dir.join("gone.json").as_os_str()), 0);
         assert_eq!(schema_share(std::ffi::OsStr::new("-")), CHUNK_BYTES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_color_follows_the_precedence_and_term_dumb_turns_a_terminal_off() {
+        use super::{Format, Terminal, env_color, look};
+        type Case<'a> = (&'a [(&'a str, &'a str)], Option<bool>);
+        let env = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, std::ffi::OsString)> = vars
+                .iter()
+                .map(|&(k, v)| (k.to_owned(), v.into()))
+                .collect();
+            env_color(move |name| vars.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()))
+        };
+        let cases: Vec<Case> = vec![
+            (&[], None),
+            (&[("NO_COLOR", "1")], Some(false)),
+            (&[("NO_COLOR", "")], None),
+            (&[("FORCE_COLOR", "1")], Some(true)),
+            (&[("FORCE_COLOR", "0")], Some(false)),
+            (&[("FORCE_COLOR", "false")], Some(false)),
+            (&[("CLICOLOR_FORCE", "1")], Some(true)),
+            (&[("CLICOLOR_FORCE", "0")], None),
+            (&[("CLICOLOR", "0")], Some(false)),
+            (&[("CLICOLOR", "1")], None),
+            (&[("TERM", "dumb")], Some(false)),
+            (&[("TERM", "xterm")], None),
+            (&[("NO_COLOR", "1"), ("FORCE_COLOR", "1")], Some(false)),
+            (&[("NO_COLOR", "1"), ("CLICOLOR_FORCE", "1")], Some(false)),
+            (
+                &[("FORCE_COLOR", "0"), ("CLICOLOR_FORCE", "1")],
+                Some(false),
+            ),
+            (&[("CLICOLOR_FORCE", "1"), ("CLICOLOR", "0")], Some(true)),
+            (&[("FORCE_COLOR", "1"), ("TERM", "dumb")], Some(true)),
+        ];
+        for (vars, want) in cases {
+            assert_eq!(env(vars), want, "{vars:?}");
+        }
+        // On a terminal, auto colors unless the environment says no.
+        let on_tty = |vars| {
+            let terminal = Terminal {
+                tty: true,
+                color: env(vars),
+            };
+            look(Format::Text, None, terminal).color
+        };
+        assert!(on_tty(&[]));
+        assert!(!on_tty(&[("TERM", "dumb")]));
+        assert!(!on_tty(&[("CLICOLOR", "0")]));
     }
 
     #[test]
@@ -1689,6 +2145,7 @@ mod tests {
             ),
             (Format::Sarif, Some(true), terminal(true, None), lines),
             (Format::Json, Some(true), terminal(true, None), lines),
+            (Format::JsonLines, Some(true), terminal(true, None), lines),
         ];
         for (format, color, terminal, want) in cases {
             assert_eq!(
@@ -1754,7 +2211,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Text output takes a translation; SARIF and JSON stay English with one in place.
+    /// A usage error under text output is translated, also after a JSON run on the same thread;
+    /// under JSON it stays English.
+    #[test]
+    fn a_text_usage_error_takes_a_translation() {
+        crate::messages::use_translation("\"error.usage\" = \"XX {error}\"\n");
+        let mut out = Vec::new();
+        let json = ["--format", "json", "--bogus"].map(std::ffi::OsString::from);
+        assert_eq!(
+            super::run_with(json, false, super::Terminal::default(), &mut out),
+            Ok(2)
+        );
+        let out = String::from_utf8(out).expect("UTF-8");
+        assert!(!out.contains("XX"), "{out}");
+        let text = [std::ffi::OsString::from("--bogus")];
+        let error = super::run_with(text, false, super::Terminal::default(), Vec::new())
+            .expect_err("a usage error");
+        assert!(error.starts_with("XX "), "{error}");
+    }
+
+    /// Text output takes a translation; SARIF, JSON and JSON Lines stay English with one in place.
     #[test]
     fn a_translation_reaches_text_output_only() {
         let dir = std::env::temp_dir().join(format!("jsonvet-locale-{}", std::process::id()));
@@ -1775,12 +2251,70 @@ mod tests {
         };
         let text = run("text");
         assert!(text.contains("XX $.a (XX 1:2)"), "{text}");
-        for format in ["json", "sarif"] {
+        for format in ["json", "jsonl", "sarif"] {
             let out = run(format);
             assert!(out.contains("duplicate key $.a (first at 1:2)"), "{out}");
             assert!(!out.contains("XX"), "{out}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_json_reports_normalized_paths_when_they_name_a_value() {
+        let dir = std::env::temp_dir().join(format!("jsonvet-paths-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temp dir");
+        let schema = dir.join("schema.json");
+        let data = dir.join("input.jsonl");
+        std::fs::write(
+            &schema,
+            r#"{"required":["missing"],"properties":{"0":{"items":{"additionalProperties":false}}}}"#,
+        )
+        .expect("write schema");
+        let long = "x".repeat(256);
+        std::fs::write(
+            &data,
+            format!(
+                "{{\"0\":[{{\"a'\\\\\\\"\\u000B\\n\\u00e9\":1,\"{long}\":2}}]}}\n{{\"0\":[{{\"repeated\":3,\"repeated\":4}}]}}\n{{\"0\":[{{\"\\ud800\":5}}]}}\n{{\"0\":[{{\"\\ufffd\":6}}]}}\n"
+            ),
+        )
+        .expect("write data");
+        let args = [
+            "--no-config".into(),
+            "--format=json".into(),
+            "--schema".into(),
+            schema.into(),
+            data.into(),
+        ];
+        let mut out = Vec::new();
+        let result = super::run_with(args, false, super::Terminal::default(), &mut out);
+        std::fs::remove_dir_all(&dir).expect("clean up");
+        assert_eq!(result, Ok(1));
+        let report: serde_json::Value = serde_json::from_slice(&out).expect("a JSON report");
+        let diagnostics = report["diagnostics"].as_array().expect("diagnostics");
+        let paths: Vec<_> = diagnostics
+            .iter()
+            .map(|finding| (finding["line"].as_u64(), finding["path"].as_str()))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                (Some(2), None), // Duplicate-key diagnostic.
+                (Some(1), Some("$")),
+                (Some(1), Some(r#"$['0'][0]['a\'\\"\u000b\né']"#)),
+                (Some(1), None), // Too long.
+                (Some(2), Some("$")),
+                (Some(2), None), // Duplicate member.
+                (Some(3), Some("$")),
+                (Some(3), None), // Lone surrogate.
+                (Some(4), Some("$")),
+                (Some(4), Some("$['0'][0]['�']")),
+            ]
+        );
+        assert!(
+            diagnostics[2]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(r#"$["0"][0]"#))
+        );
     }
 
     /// A JSON Lines file and a `--schema` error get the same code frames on a terminal as any

@@ -83,15 +83,15 @@ expression: "serde_json::to_string_pretty(&sarif).expect(\"JSON\")"
           "rules": [
             {
               "fullDescription": {
-                "text": "the first syntax error; checking stops there."
+                "text": "up to 100 syntax errors in the file."
               },
               "help": {
-                "text": "The file is not valid in its dialect: a missing or extra comma, a comment in strict JSON, an unclosed string. jsonvet reports the first one and stops there, since what follows cannot be read reliably. --fix removes a trailing comma where the dialect forbids it.\n\n  Bad (json):  {\"a\": 1,}\n  Good (json): {\"a\": 1}"
+                "text": "The file is not valid in its dialect: a missing or extra comma, a comment in strict JSON, an unclosed string. jsonvet reports up to 100 syntax errors per file. After the first, it looks only for more syntax errors and can stop early if it cannot reliably continue. If trailing commas are the only syntax errors, --fix can remove them.\n\n  Bad (json):  {\"a\": 1,}\n  Good (json): {\"a\": 1}"
               },
               "helpUri": "https://simonvanlierde.com/jsonvet/docs/usage.html#syntax",
               "id": "syntax",
               "shortDescription": {
-                "text": "the first syntax error; checking stops there"
+                "text": "up to 100 syntax errors in the file"
               }
             },
             {
@@ -177,7 +177,7 @@ expression: "serde_json::to_string_pretty(&sarif).expect(\"JSON\")"
                 "text": "a jsonvet-ignore comment that hides nothing or names a rule it cannot hide."
               },
               "help": {
-                "text": "In jsonc, jwcc and json5, a comment jsonvet-ignore RULE turns RULE off for the next line that starts with a token. Name more rules with commas, and give a reason after --. This rule reports a name in such a comment that hides nothing, is no rule, is a rule that is always an error (syntax, unreadable or schema), is a rule about the whole file (byte-order-mark, mixed-line-endings or missing-final-newline), or repeats a rule that an earlier name already gives for the same line. A name whose rule is off for the file is not reported. A suppression that names unused-suppression hides nothing, so it is reported too.\n\n  Bad:  {\"a\": 1, // jsonvet-ignore duplicate-key<newline>\"b\": 2}\n  Good: {\"a\": 1,<newline>\"b\": 2}"
+                "text": "In jsonc, jwcc and json5, a comment jsonvet-ignore RULE turns RULE off for the next line that starts with a token. Name more rules with commas, and give a reason after --. This rule reports a name in such a comment that hides nothing, is no rule, or repeats a rule that an earlier name already gives for the same line. It also reports a name for a rule that is always an error (syntax, unreadable or schema) and a name for a rule about the whole file (byte-order-mark, mixed-line-endings or missing-final-newline). A name whose rule is off for the file is not reported. A suppression that names unused-suppression hides nothing, so it is reported too.\n\n  Bad:  {\"a\": 1, // jsonvet-ignore duplicate-key<newline>\"b\": 2}\n  Good: {\"a\": 1,<newline>\"b\": 2}"
               },
               "helpUri": "https://simonvanlierde.com/jsonvet/docs/usage.html#unused-suppression",
               "id": "unused-suppression",
@@ -203,7 +203,7 @@ expression: "serde_json::to_string_pretty(&sarif).expect(\"JSON\")"
                 "text": "a value the file's JSON Schema rejects."
               },
               "help": {
-                "text": "A value the file's JSON Schema rejects, such as a missing required key or a string where the schema wants a number. The schema comes from --schema, the config file's schemas or a local $schema in the file, then falls back to SchemaStore when --schema-catalog is on. Always an error: --error, --warn, --ignore and settings files do not take this rule."
+                "text": "A value the file's JSON Schema rejects, such as a missing required key or a string where the schema wants a number. The schema comes from --schema, a schemas entry or the file's $schema (a local path or an allowed URL). With --schema-catalog, SchemaStore is the fallback. If a SchemaStore schema or a schema at an allowed URL cannot be used, a note explains why the file was checked without it. Always an error: --error, --warn, --ignore and settings files do not take this rule."
               },
               "helpUri": "https://simonvanlierde.com/jsonvet/docs/usage.html#schema",
               "id": "schema",

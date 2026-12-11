@@ -1,13 +1,29 @@
 // A thin client for `jsonvet lsp`: the server does the checking, fixing and formatting.
 
-import { ConfigurationTarget, type ExtensionContext, window, workspace } from "vscode";
+import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { ConfigurationTarget, commands, type ExtensionContext, window, workspace } from "vscode";
 import { LanguageClient, type ServerOptions } from "vscode-languageclient/node";
-import { afterAnswer, languageIdOf, shouldAskAboutBuiltIn, withoutBuiltIn } from "./diagnostics.ts";
+import {
+  afterAnswer,
+  languageIdOf,
+  missingProgramMessage,
+  oldProgramMessage,
+  serverCommand,
+  shouldAskAboutBuiltIn,
+  withoutBuiltIn,
+} from "./diagnostics.ts";
 
 let client: LanguageClient | undefined;
+let restarting: Promise<void> | undefined;
 
 export async function activate(context: ExtensionContext): Promise<void> {
-  const command = workspace.getConfiguration("jsonvet").get<string>("path") || "jsonvet";
+  const bundled = join(context.extensionPath, "bin", process.platform === "win32" ? "jsonvet.exe" : "jsonvet");
+  const command = serverCommand(
+    workspace.getConfiguration("jsonvet").get<string>("path"),
+    existsSync(bundled) ? bundled : undefined,
+  );
   // The server takes its config search's stop folders from the workspace folders, not from its
   // working directory.
   const server: ServerOptions = { command, args: ["lsp"] };
@@ -16,31 +32,86 @@ export async function activate(context: ExtensionContext): Promise<void> {
     scheme: "file",
     language,
   }));
-  client = new LanguageClient("jsonvet", "jsonvet", server, {
+  let started = false;
+  let settingsChanged = false;
+  const active = new LanguageClient("jsonvet", "jsonvet", server, {
     // No `synchronize`: the server registers its own watchers for the settings files.
     documentSelector,
+    initializationOptions: () => {
+      settingsChanged = false;
+      const maxProblems = workspace.getConfiguration("jsonvet").get<number>("maxProblems", 0);
+      return { maxProblems: Number.isSafeInteger(maxProblems) && maxProblems > 0 ? maxProblems : 0 };
+    },
     middleware: {
       handleDiagnostics(uri, diagnostics, next) {
-        const builtIn = workspace.getConfiguration("json", uri).get<boolean>("validate.enable", true);
+        const builtIn = workspace.getConfiguration("json").get<boolean>("validate.enable", true);
         next(uri, withoutBuiltIn(languageIdOf(workspace.textDocuments, uri), builtIn, diagnostics));
       },
     },
   });
-  await client.start();
-  // The filter applies as diagnostics arrive, so the server sends them again after a change.
+  client = active;
+  const refreshSettings = () => {
+    if (!started || restarting || !settingsChanged || client !== active) {
+      return;
+    }
+    restarting = (async () => {
+      try {
+        // Each initialization picks up changes that arrived before its options were sent.
+        while (settingsChanged && client === active) {
+          await active.restart();
+        }
+      } catch (error) {
+        active.error("Could not restart jsonvet", error);
+      } finally {
+        restarting = undefined;
+      }
+    })();
+  };
   context.subscriptions.push(
     workspace.onDidChangeConfiguration((change) => {
-      if (change.affectsConfiguration("json.validate.enable")) {
-        void client?.restart();
+      if (change.affectsConfiguration("json.validate.enable") || change.affectsConfiguration("jsonvet.maxProblems")) {
+        settingsChanged = true;
+        refreshSettings();
       }
     }),
   );
+  try {
+    await active.start();
+  } catch (error) {
+    const message = missingProgramMessage(error, command) ?? oldProgramMessage(await versionOf(command), command);
+    if (!message) {
+      throw error;
+    }
+    client = undefined;
+    // Marks the client disposed, which also stops its restarts. Its stop rejects, as the server
+    // never ran, and there is nothing else to clean up.
+    active.dispose().catch(() => undefined);
+    // Not awaited: activation should not wait for an answer.
+    void window.showErrorMessage(message, "Open setting").then((choice) => {
+      if (choice) {
+        void commands.executeCommand("workbench.action.openSettings", "jsonvet.path");
+      }
+    });
+    return;
+  }
+  started = true;
+  refreshSettings();
   // Not awaited: the question waits for an answer, and activation should not.
   void askAboutBuiltInValidation(context);
 }
 
-export function deactivate(): Promise<void> | undefined {
-  return client?.stop();
+/// What `program --version` prints, or "" when it cannot be run within 5 s.
+function versionOf(program: string): Promise<string> {
+  return new Promise((resolve) => {
+    execFile(program, ["--version"], { timeout: 5000 }, (error, stdout) => resolve(error ? "" : stdout));
+  });
+}
+
+export async function deactivate(): Promise<void> {
+  const active = client;
+  client = undefined;
+  await restarting;
+  await active?.stop();
 }
 
 // While VS Code's own JSON validation is on, jsonvet leaves syntax errors and duplicate keys in

@@ -32,12 +32,14 @@ fn options(settings: &FormatSettings, user: bool, style: editorconfig::Style) ->
         normalize_json5: settings.normalize_json5.unwrap_or(defaults.normalize_json5),
         bracket_spacing: settings.bracket_spacing.unwrap_or(defaults.bracket_spacing),
         fill_numbers: settings.fill_numbers.unwrap_or(defaults.fill_numbers),
+        sort_keys: settings.sort_keys.unwrap_or(defaults.sort_keys),
     }
 }
 
 /// The dialect and rules, and the layout, that `jsonvet fmt` uses for the file at `path`.
 pub(crate) fn setup(
     path: &Path,
+    text: &str,
     resolver: &Mutex<Resolver>,
     styles: &editorconfig::Cache,
 ) -> Result<(Config, FormatOptions), String> {
@@ -45,7 +47,7 @@ pub(crate) fn setup(
         let mut resolver = lock(resolver);
         (resolver.for_file(path)?, resolver.search_dirs(path))
     };
-    let config = settings.config_for(&path.to_string_lossy());
+    let config = settings.config_for(&path.to_string_lossy(), text);
     let style = styles.style(path, &dirs);
     Ok((
         config,
@@ -90,17 +92,30 @@ pub(crate) fn run(
         |file| one(file, &stdin_name, check_only, resolver, &styles),
     );
     let (mut failed, mut changed) = (false, false);
+    let mut written = Ok(());
     for done in done {
         let done = done?;
-        for problem in &done.problems {
-            writeln!(io::stderr(), "{problem}").map_err(write_error)?;
-        }
-        out.write_all(done.out.as_bytes()).map_err(write_error)?;
         failed |= done.failed;
         changed |= done.changed;
+        if written.is_ok() {
+            written = emit(&done, &mut out);
+        }
     }
-    out.flush().map_err(write_error)?;
-    Ok(u8::from(failed || (check_only && changed)))
+    if written.is_ok() {
+        written = out.flush();
+    }
+    // A reader that has gone, as with `| head`, wants no more output: the verdict so far stands.
+    match written {
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(write_error(e)),
+        _ => Ok(u8::from(failed || (check_only && changed))),
+    }
+}
+
+fn emit(done: &Done, out: &mut impl Write) -> io::Result<()> {
+    for problem in &done.problems {
+        writeln!(io::stderr(), "{problem}")?;
+    }
+    out.write_all(done.out.as_bytes())
 }
 
 /// The catalog text for a file the formatter refused. Sizes are in decimal units,
@@ -150,8 +165,8 @@ fn one(
         }
     };
     let path = Path::new(shown);
-    let (config, options) = setup(path, resolver, styles)?;
-    let formatted = match jsonvet::format(&text, &config, &options) {
+    let (config, options) = setup(path, &text, resolver, styles)?;
+    let formatted = match jsonvet::format_file(path, &text, &config, &options) {
         Ok(formatted) => formatted,
         Err(jsonvet::FormatError::Syntax(report)) => {
             for problem in report
@@ -221,6 +236,7 @@ mod tests {
             normalize_json5: Some(true),
             bracket_spacing: None,
             fill_numbers: Some(true),
+            sort_keys: Some(true),
         };
         let got = options(&settings, false, style);
         assert_eq!((got.indent, got.width), (Indent::Tab, 60));
@@ -232,11 +248,11 @@ mod tests {
             got.bracket_spacing,
             FormatOptions::default().bracket_spacing
         );
-        assert!(got.normalize_json5 && got.fill_numbers);
+        assert!(got.normalize_json5 && got.fill_numbers && got.sort_keys);
         let got = options(&FormatSettings::default(), false, Style::default());
         assert_eq!(
-            (got.indent, got.width, got.normalize_json5),
-            (Indent::Spaces(2), 80, false)
+            (got.indent, got.width, got.normalize_json5, got.sort_keys),
+            (Indent::Spaces(2), 80, false, false)
         );
     }
 }

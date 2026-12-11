@@ -4,7 +4,8 @@ name: ci
 # that already passed on the pull request's head.
 # The weekly run exists for the caches: a pull request restores them but never saves one (an
 # entry saved on a PR is visible to that PR alone and crowds out the rest), so the run on main
-# is what writes the entries every pull request starts from. It also keeps the workflow enabled.
+# is what writes the entries every pull request starts from. It also keeps the workflow enabled,
+# and its `cargo deny` catches a new RustSec advisory against Cargo.lock without waiting for a PR.
 on:
   pull_request:
   schedule:
@@ -21,11 +22,39 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # The Rust that builds the release wheels; keep it equal to RELEASE_RUST in wheels.yml.
-  RELEASE_RUST: "1.99.1"
+  RELEASE_RUST: "1.100.0"
   # The uv every job sets up, as in release.yml and mise.toml. Renovate bumps all three.
-  PINNED_UV: "0.13.5"
+  PINNED_UV: "0.13.9"
 
 jobs:
+  # Whether a pull request changes code: any file outside the docs, the editors, the playground,
+  # the conformance matrix and the project's prose. The tests read README.md, docs/usage.md,
+  # docs/format.md and docs/json-output.schema.json, so those count as code. A pull request
+  # without code runs only `lint` and `vscode`. The gated jobs run unless `code` is 'false', so a
+  # scheduled or manual run (which skips this job) and a failed run of this job run everything.
+  changes:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.diff.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2 # the merge commit and the base branch
+      - id: diff
+        run: |
+          # --no-renames: a file moved into an excluded folder must still list its old path.
+          git diff --name-only --no-renames HEAD^1 HEAD > "$RUNNER_TEMP/files"
+          cat "$RUNNER_TEMP/files"
+          if grep -Eqx 'README\.md|docs/(usage|format)\.md|docs/json-output\.schema\.json' "$RUNNER_TEMP/files" ||
+            grep -Evqx '(docs|editors|playground|conformance|scripts/docs-site|\.github/ISSUE_TEMPLATE)/.*|[A-Z_]+\.md|\.github/pull_request_template\.md|CITATION\.cff|codemeta\.json|citesync\.toml|wrangler\.preview\.jsonc' "$RUNNER_TEMP/files"; then
+            echo code=true >> "$GITHUB_OUTPUT"
+          else
+            echo code=false >> "$GITHUB_OUTPUT"
+          fi
+
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -40,36 +69,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
-          tool: cargo-deny@0.20.2
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo doc --workspace --no-deps --locked
-        env:
-          RUSTDOCFLAGS: -D warnings
-      - run: cargo deny check --hide-inclusion-graph advisories bans licenses sources
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+          tool: cargo-deny@0.22.0,just@1.45.0,prek@0.5.11
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.PINNED_UV }}
           save-cache: ${{ github.event_name != 'pull_request' }}
-      # The repo's Python (the hook placeholder and scripts/) and the workflows, through the ruff
-      # and zizmor hooks in .pre-commit-config.yaml, so its revs are the only ruff and zizmor pins.
-      # Only these: the other hooks guard commits or repeat the cargo steps above.
-      - run: uvx prek@0.5.7 run ruff-check ruff-format zizmor --all-files --show-diff-on-failure
+      - name: List dependency licenses
+        run: cargo deny --locked list --layout crate
+      # The justfile's lint recipe enforces the license allow-list in deny.toml.
+      - run: just lint
         # The token turns on zizmor's online audits, so a stale pin comment fails here too.
         env:
           GH_TOKEN: ${{ github.token }}
-      # The crates, the placeholder's wheel pin and the check-json5 package name one release.
-      - run: uv run scripts/check-versions.py
-      # Zenodo reads CITATION.cff on each release and refuses a file the schema rejects.
-      - run: uvx cffconvert@2.0.0 --validate -i CITATION.cff
-      # The schema allows a licence list, but Zenodo takes one id (3.4.0 and 3.5.0 failed with a list).
-      - run: uvx cffconvert@2.0.0 -f zenodo -i CITATION.cff | jq -e '.license.id | type == "string"'
-      # The conformance page is rendered from conformance/results/; the parser runs stay local.
-      - run: uv run conformance/report.py && git diff --exit-code docs/conformance.md docs/conformance.json README.md
-      # A parser or image bump must come with a matrix re-run, so the results say what ran.
-      - run: uv run conformance/run.py --check
 
   # The VS Code client in editors/vscode: lint, types, unit tests and the bundle `just vsix` packages.
   # It also runs the docs pages' tests, which check links into README.md, tests/ and the rest of
@@ -89,17 +102,23 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
           package_json_file: editors/vscode/package.json
       - run: pnpm install --frozen-lockfile
       - run: pnpm run check
       - run: pnpm test
-      - run: pnpm run build
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: just@1.45.0
+      # Builds and packages the .vsix as release.yml does, so a packaging error shows before a tag.
+      - run: just vsix
       - run: pnpm --dir ../../scripts/docs-site install --frozen-lockfile
       - run: pnpm --dir ../../scripts/docs-site test
 
   test:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -118,7 +137,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
-      - uses: taiki-e/install-action@1919c4a95903d2c33e4a221102edca87309fc14b # v2.89.0
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest@0.9.148
       # The lint job covers Linux; code behind cfg(unix) or cfg(windows) warns only on its own OS.
@@ -138,6 +157,8 @@ jobs:
   # The oldest Rust the crates support, from rust-version in Cargo.toml. Builds the library and
   # binaries only: test-only dependencies may need a newer compiler.
   msrv:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -152,27 +173,71 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - run: cargo check --workspace --lib --bins --locked
 
+  # The Action's attestation check (scripts/action.sh `verify_wheel`) on a real attested wheel:
+  # test-action.sh runs it against a stand-in gh only. The 4.0.0 wheel, pinned by its hash.
+  attestation:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          URL: https://files.pythonhosted.org/packages/50/a5/dc058946e09be0f08c144a67bf1b326dbd20d692146dcefdec6b5bdd3452/jsonvet-4.0.0-py3-none-manylinux_2_28_x86_64.whl
+          SHA256: 8fab481fa65fea7991ade4a2290c61f6f65ae3f99a973688747f59b250f1eb26
+        run: |
+          wheel=$RUNNER_TEMP/${URL##*/}
+          curl -sSfL --retry 3 -o "$wheel" "$URL"
+          echo "$SHA256  $wheel" | sha256sum -c
+          . scripts/action.sh
+          verify_wheel "$wheel" "==4.0.0" true
+
   # Code paths that could turn quadratic stay linear, by valgrind's instruction counts at n and 10n:
   # crates/jsonvet-cli/tests/scaling.rs. The diff_json5 fuzz target builds on stable without
-  # cargo-fuzz, which is enough to time json5 in it.
+  # cargo-fuzz, which is enough to time json5 in it. Then jsonvet against check-json5 1.4.1, file
+  # by file (docs/design.md). One job, so both use one fat-LTO release build and its cache.
   scaling:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: true # tests/json5-tests, which the differential test samples
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: ${{ env.PINNED_UV }}
+          save-cache: ${{ github.event_name != 'pull_request' }}
       - run: sudo apt-get update && sudo apt-get install -y valgrind
       - run: cargo build --release --manifest-path fuzz/Cargo.toml --bin diff_json5
       - run: cargo test --release --locked -p jsonvet-cli --test scaling -- --ignored
         env:
           JSONVET_DIFF_JSON5: ${{ github.workspace }}/fuzz/target/release/diff_json5
+      # This step and the next run after a failed scaling test too, so one cannot hide the other.
+      - if: ${{ !cancelled() }}
+        run: cargo build --release --locked -p jsonvet-cli
+      # A new sample each run; rerun a failure locally with the seed printed here.
+      - name: Compare with check-json5 on 5,000 cases
+        if: ${{ !cancelled() }}
+        env:
+          SEED: ${{ github.run_id }}
+        run: |
+          echo "seed: $SEED (uv run scripts/differential.py --cases 5000 --seed $SEED)"
+          uv run scripts/differential.py --cases 5000 --seed "$SEED"
 
   # Instruction counts under callgrind for `check` (crates/jsonvet/benches/check.rs) and for whole
   # `--schema` runs (crates/jsonvet-cli/benches/schema.rs). On a pull request the job counts the
@@ -181,6 +246,8 @@ jobs:
   # When the base has no benchmarks, or needs another gungraun-runner, its step fails without
   # failing the job, and the second run saves its counts with nothing to compare and a warning.
   bench:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -224,40 +291,14 @@ jobs:
           { echo '```text'; sed 's/\x1b\[[0-9;]*m//g' counts.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
-  # jsonvet against check-json5 1.4.1, file by file; see docs/design.md.
-  differential:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          submodules: true
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.event_name != 'pull_request' }}
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
-        with:
-          version: ${{ env.PINNED_UV }}
-          save-cache: ${{ github.event_name != 'pull_request' }}
-      - run: cargo build --release --locked -p jsonvet-cli
-      # A new sample each run; rerun a failure locally with the seed printed here.
-      - name: Compare on 5,000 cases
-        env:
-          SEED: ${{ github.run_id }}
-        run: |
-          echo "seed: $SEED (uv run scripts/differential.py --cases 5000 --seed $SEED)"
-          uv run scripts/differential.py --cases 5000 --seed "$SEED"
-
   # The wheel, built the way the release does, and the hook as users install it, on every OS:
   # pre-commit and prek install this repository, and its placeholder setup.py pins the jsonvet
   # wheel. Until that version is on PyPI, the wheel built here stands in for it, through pip's and
   # uv's find-links settings.
   hook:
-    # The OS alone, without the container image: the ruleset requires `hook (ubuntu-latest)`.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    # The OS alone, without the container image, so the check names stay short.
     name: hook (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -276,7 +317,7 @@ jobs:
           persist-credentials: false
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
-          maturin-version: v1.15.0
+          maturin-version: v1.16.0
           working-directory: crates/jsonvet-cli
           args: --release --locked --out ../../dist
           manylinux: auto
@@ -287,7 +328,7 @@ jobs:
         with:
           name: wheel-${{ matrix.os }}
           path: dist/
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.PINNED_UV }}
           save-cache: ${{ github.event_name != 'pull_request' }}
@@ -300,9 +341,9 @@ jobs:
           uv run scripts/smoke.py dist/*.whl
           printf '{"a": 1}\n' > ok.json
           printf '{"a": 1, "a": 2}\n' > dup.json
-          for tool in pre-commit@4.7.0 prek@0.5.7; do
+          for tool in pre-commit@4.7.0 prek@0.5.11; do
             uvx "$tool" try-repo . jsonvet --files ok.json
-            if uvx "$tool" try-repo . check-json5 --files dup.json; then
+            if uvx "$tool" try-repo . jsonvet --files dup.json; then
               echo "$tool: the hook passed a duplicate key"
               exit 1
             fi
@@ -353,7 +394,7 @@ jobs:
         continue-on-error: true
         uses: $/
         with:
-          args: --strict conf.json5
+          args: --dialect json:conf.json5
           verify: false
       - name: "** reaches nested files"
         id: globstar
@@ -398,9 +439,10 @@ jobs:
           assert uris == ["nested/deep/dup.json"], uris
           '
 
-  # What the release publishes besides the wheels: the sdist, built and installed from source;
-  # the check-json5 package; and the crates, packaged and built as crates.io will see them.
+  # Check the source distribution and the packaged Rust crates before they ship.
   packaging:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -415,18 +457,20 @@ jobs:
           save-if: ${{ github.event_name != 'pull_request' }}
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
-          maturin-version: v1.15.0
+          maturin-version: v1.16.0
           working-directory: crates/jsonvet-cli
           command: sdist
           args: --out ../../dist
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: ${{ env.PINNED_UV }}
           save-cache: ${{ github.event_name != 'pull_request' }}
-      - name: Install the sdist and the check-json5 package, and run them
-        run: |
-          uv build --out-dir compat-dist compat/check-json5
-          uv run scripts/smoke.py dist/*.tar.gz compat-dist/*.whl
+      - name: Install and run jsonvet from the source distribution
+        run: uv run scripts/smoke.py dist/*.tar.gz
+      # The library has no unpublished dependency, so it packages and builds in full. jsonvet-cli
+      # needs the library version it pins from crates.io, so it only lists.
+      - name: Build the library package
+        run: cargo package --locked -p jsonvet
       # Each crate and the sdist must carry both license texts, the same as the root files.
       - name: Check the LICENSE files
         run: |
@@ -442,3 +486,22 @@ jobs:
       # Both crates, with jsonvet-cli built against the packaged jsonvet even when its `=x.y.z`
       # version is not on crates.io yet. The release job skips this with --no-verify.
       - run: cargo publish --dry-run --locked --workspace
+
+  # The check the ruleset requires for this workflow's jobs. A matrix job skipped by its `if`
+  # reports no check under its legs' names, so the ruleset cannot require those directly. A job
+  # skipped because `changes` found no code passes here; one that failed or was cancelled fails
+  # this one. `always()` and not `!cancelled()`, so a cancelled run fails here instead of leaving a
+  # skipped check, which the ruleset counts as passed.
+  ci-ok:
+    needs: [lint, vscode, test, msrv, attestation, scaling, bench, hook, action, packaging]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail when a job failed or was cancelled
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        env:
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          echo "$RESULTS"
+          exit 1

@@ -1,18 +1,22 @@
 //! `jsonvet lsp`: a language server on standard input and output. It checks each open document
-//! as a run checks the file at its path, offers the safe fixes as code actions, and formats as
-//! `jsonvet fmt` does, all of a document or a range of it.
+//! as a run checks the file at its path, offers schema completion and hover, and applies the same
+//! fixes and formatting as the command line.
 
-use std::cell::{Cell, RefCell};
+mod assistance;
+
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
-use jsonvet::{Config, Severity, Utf16Index};
+use jsonvet::{Config, Fixed, Problem, Severity, Utf16Index};
 use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestId, Response};
 use serde_json::{Value, json};
 
+use crate::EditorSchema;
 use crate::args::ConfigSource;
 use crate::settings::{Resolver, Settings};
 use crate::{editorconfig, format, frame, messages, rules, sarif, settings};
@@ -61,6 +65,8 @@ fn initialize(connection: &Connection) -> Result<Option<(Value, bool)>, String> 
         // Full: every change is checked against the whole text anyway.
         "textDocumentSync": { "openClose": true, "change": 1 },
         "codeActionProvider": { "codeActionKinds": ["quickfix", FIX_ALL], "resolveProvider": true },
+        "completionProvider": { "triggerCharacters": ["\"", "'", ":", ","] },
+        "hoverProvider": true,
         "documentFormattingProvider": true,
         "documentRangeFormattingProvider": true,
         "workspace": { "workspaceFolders": { "supported": true, "changeNotifications": true } },
@@ -103,11 +109,17 @@ fn serve(connection: &Connection) -> Result<bool, String> {
     let mut client = Client::from_params(&params, utf8);
     // lsp-server hands over one message at a time. A thread queues them all, so the loop sees
     // the changes already sent and checks only the last text of each document.
-    let (queue_in, receiver) = std::sync::mpsc::channel();
+    let (queue_in, receiver) = mpsc::channel();
     let input = connection.receiver.clone();
-    std::thread::spawn(move || input.iter().try_for_each(|message| queue_in.send(message)));
+    client.downloads.queue = Some(queue_in.clone());
+    std::thread::spawn(move || {
+        let _ = input
+            .iter()
+            .try_for_each(|message| queue_in.send(Event::Client(message)));
+        let _ = queue_in.send(Event::InputEnd);
+    });
     let mut queue = VecDeque::new();
-    let mut documents = HashMap::new();
+    let mut documents = HashMap::<String, Document>::new();
     let mut revision = 0;
     let mut shut_down = false;
     let (mut schema_paths, mut watch_revision) = (BTreeSet::new(), 0);
@@ -116,44 +128,58 @@ fn serve(connection: &Connection) -> Result<bool, String> {
         match message {
             // After shutdown the protocol allows only `exit`: refuse requests, a second shutdown
             // too, and drop the rest.
-            Message::Request(request) if shut_down => {
+            Event::Client(Message::Request(request)) if shut_down => {
                 send(Message::Response(Response::new_err(
                     request.id,
                     ErrorCode::InvalidRequest as i32,
                     "the server is shutting down".to_owned(),
                 )))?;
             }
-            Message::Request(request) if request.method == "shutdown" => {
+            Event::Client(Message::Request(request)) if request.method == "shutdown" => {
                 shut_down = true;
+                client.downloads = Downloads::default();
                 send(Message::Response(Response::new_ok(request.id, Value::Null)))?;
             }
-            Message::Request(request) => {
+            Event::Client(Message::Request(request)) => {
                 send(Message::Response(answer(&request, &documents, &client)))?;
             }
-            Message::Notification(note) if note.method == "exit" => return Ok(shut_down),
-            Message::Notification(_) if shut_down => {}
+            Event::Client(Message::Notification(note)) if note.method == "exit" => {
+                return Ok(shut_down);
+            }
+            Event::InputEnd => break,
+            Event::Client(Message::Notification(_)) | Event::Downloaded { .. } if shut_down => {}
+            Event::Downloaded { url, result } => {
+                after_download(&url, result, &mut documents, &client).try_for_each(send)?;
+            }
             // A settings file or a workspace folder changed: every open document again, unless
             // another settings change waits.
-            Message::Notification(note)
+            Event::Client(Message::Notification(note))
                 if note.method == "workspace/didChangeWatchedFiles"
                     || note.method == "workspace/didChangeWorkspaceFolders" =>
             {
                 if let Some(event) = note.params.get("event") {
                     move_roots(&mut client.roots, event);
                 }
+                // Requests between superseding changes must not see the old settings' fixes.
                 if superseded(&note, &queue) {
+                    for document in documents.values_mut() {
+                        document.scans = Scans::default();
+                    }
                     continue;
                 }
-                recheck_all(&mut documents, &client).try_for_each(send)?;
+                documents
+                    .iter_mut()
+                    .filter_map(|(uri, document)| recheck(uri, document, &client))
+                    .try_for_each(send)?;
             }
-            Message::Notification(note) => {
+            Event::Client(Message::Notification(note)) => {
                 let superseded = superseded(&note, &queue);
                 let update = update(&note, &mut documents, &mut revision, &client, superseded);
                 if let Some(published) = update {
                     send(Message::Notification(published))?;
                 }
             }
-            Message::Response(response) => refused(response).map_or(Ok(()), send)?,
+            Event::Client(Message::Response(response)) => refused(response).map_or(Ok(()), send)?,
         }
         for request in schema_watches(&params, &documents, &mut schema_paths, &mut watch_revision) {
             send(Message::Request(request))?;
@@ -299,10 +325,10 @@ fn exact_glob(path: &Path) -> String {
 /// Whether a message waiting in `queue` makes the check `note` asks for moot: a later change or
 /// close of the same document, or a later change to the watched files, which checks every
 /// document again.
-fn superseded(note: &Notification, queue: &VecDeque<Message>) -> bool {
+fn superseded(note: &Notification, queue: &VecDeque<Event>) -> bool {
     let uri = |note: &Notification| note.params.pointer("/textDocument/uri").cloned();
     queue.iter().any(|message| {
-        let Message::Notification(later) = message else {
+        let Event::Client(Message::Notification(later)) = message else {
             return false;
         };
         match (note.method.as_str(), later.method.as_str()) {
@@ -321,16 +347,145 @@ fn superseded(note: &Notification, queue: &VecDeque<Message>) -> bool {
     })
 }
 
-/// What the client can take, from its capabilities, and the workspace folders it opened.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoverMarkup {
+    Plaintext,
+    Markdown,
+}
+
+/// The client's capabilities, settings and workspace folders.
 struct Client {
     /// The workspace folders, as paths: none when the client named none.
     roots: Vec<PathBuf>,
     /// Positions in UTF-8 bytes, not UTF-16 units.
     utf8: bool,
+    hover_markup: HoverMarkup,
     /// Workspace edits that name the version of the document they edit.
     versioned: bool,
     /// Code action data is preserved and the client resolves edits when it needs them.
     resolve: bool,
+    /// The most diagnostics to publish per file, or `usize::MAX` for no limit.
+    max_problems: usize,
+    downloads: Downloads,
+}
+
+/// Only the input thread forwards protocol messages. Download results come from the worker.
+#[derive(Debug)]
+enum Event {
+    Client(Message),
+    Downloaded {
+        url: String,
+        result: Result<(), String>,
+    },
+    InputEnd,
+}
+
+/// Background downloads of `remote-schemas` URLs, so a slow host never holds up an answer.
+#[derive(Default)]
+struct Downloads {
+    /// The server's own message queue, which hears when a download ends: none in most tests.
+    queue: Option<mpsc::Sender<Event>>,
+    worker: OnceCell<DownloadWorker>,
+    reported_start_error: Cell<bool>,
+    /// Only accepted URLs count as tried. A full queue can turn a URL away temporarily.
+    tried: RefCell<std::collections::HashSet<String>>,
+}
+
+impl Downloads {
+    fn selected(&self, url: String, fresh: bool) -> RemoteSchema {
+        let retry = !fresh && !self.start(&url);
+        RemoteSchema { url, retry }
+    }
+
+    /// Whether this URL has been accepted, including an earlier request for the same URL.
+    fn start(&self, url: &str) -> bool {
+        self.start_with(url, |queue| {
+            DownloadWorker::new(queue, |url| {
+                download_schema(settings::user_config_path().as_deref(), url)
+            })
+        })
+    }
+
+    fn start_with(
+        &self,
+        url: &str,
+        spawn: impl FnOnce(mpsc::Sender<Event>) -> std::io::Result<DownloadWorker>,
+    ) -> bool {
+        let mut tried = self.tried.borrow_mut();
+        if tried.contains(url) {
+            return true;
+        }
+        let worker = self.worker.get().or_else(|| {
+            let queue = self.queue.as_ref()?;
+            match spawn(queue.clone()) {
+                Ok(worker) => Some(self.worker.get_or_init(|| worker)),
+                Err(error) => {
+                    // A later check can retry. Only the first failure reaches the client log.
+                    if !self.reported_start_error.replace(true) {
+                        let _ = queue.send(Event::Downloaded {
+                            url: url.to_owned(),
+                            result: Err(error.to_string()),
+                        });
+                    }
+                    None
+                }
+            }
+        });
+        if let Some(worker) = worker
+            && worker.jobs.try_send(url.to_owned()).is_ok()
+        {
+            tried.insert(url.to_owned());
+            return true;
+        }
+        false
+    }
+}
+
+const PENDING_DOWNLOADS: usize = 8;
+
+struct DownloadWorker {
+    jobs: mpsc::SyncSender<String>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl DownloadWorker {
+    fn new(
+        queue: mpsc::Sender<Event>,
+        download: impl Fn(&str) -> Result<(), String> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        let (jobs, pending) = mpsc::sync_channel::<String>(PENDING_DOWNLOADS);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&stopped);
+        std::thread::Builder::new().spawn(move || {
+            while let Ok(url) = pending.recv() {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let result = download(&url);
+                if queue.send(Event::Downloaded { url, result }).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Self { jobs, stopped })
+    }
+}
+
+impl Drop for DownloadWorker {
+    fn drop(&mut self) {
+        // A channel still delivers buffered jobs after its sender goes away.
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+}
+
+/// A queued URL must still be allowed when its turn comes.
+fn download_schema(config: Option<&Path>, url: &str) -> Result<(), String> {
+    let settings = config
+        .filter(|path| path.is_file())
+        .map(|path| settings::load(path, None))
+        .transpose()?
+        .unwrap_or_default();
+    crate::catalog::download(&settings.remote_schemas, url)
 }
 
 impl Client {
@@ -357,29 +512,73 @@ impl Client {
         Self {
             roots,
             utf8,
+            hover_markup: params
+                .pointer("/capabilities/textDocument/hover/contentFormat")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .find_map(|value| match value.as_str()? {
+                    "plaintext" => Some(HoverMarkup::Plaintext),
+                    "markdown" => Some(HoverMarkup::Markdown),
+                    _ => None,
+                })
+                .unwrap_or(HoverMarkup::Plaintext),
             resolve: flag("/capabilities/textDocument/codeAction/dataSupport")
                 && params
                     .pointer("/capabilities/textDocument/codeAction/resolveSupport/properties")
                     .and_then(Value::as_array)
                     .is_some_and(|properties| properties.iter().any(|p| p == "edit")),
             versioned: flag("/capabilities/workspace/workspaceEdit/documentChanges"),
+            max_problems: params
+                .pointer("/initializationOptions/maxProblems")
+                .and_then(Value::as_u64)
+                .and_then(|limit| usize::try_from(limit).ok())
+                .filter(|&limit| limit > 0)
+                .unwrap_or(usize::MAX),
+            downloads: Downloads::default(),
         }
     }
 }
 
-/// Checks every open document again, after a settings file or workspace folder changed, and
-/// gives the diagnostics to publish for each.
-fn recheck_all<'a>(
+/// A finished job frees a queue slot, including when its schema could not be downloaded.
+fn after_download<'a>(
+    url: &'a str,
+    result: Result<(), String>,
     documents: &'a mut HashMap<String, Document>,
     client: &'a Client,
 ) -> impl Iterator<Item = Message> + 'a {
-    documents.iter_mut().filter_map(|(uri, document)| {
-        let path = path_of(uri)?;
-        let (diagnostics, schemas) = diagnostics(uri, &path, &document.text, client);
-        document.schemas = schemas;
-        let version = document.version.clone();
-        Some(Message::Notification(publish(uri, version, diagnostics)))
-    })
+    let refreshed = result.is_ok();
+    let log = result.err().map(|error| {
+        let message = messages::fill("remote.download", &[("url", &url), ("error", &error)]);
+        Message::Notification(Notification::new(
+            "window/logMessage".to_owned(),
+            json!({ "type": 2, "message": message }),
+        ))
+    });
+    log.into_iter()
+        .chain(documents.iter_mut().filter_map(move |(uri, document)| {
+            let remote = document.scans.remote.as_mut()?;
+            if refreshed && remote.url == url {
+                return recheck(uri, document, client);
+            }
+            if remote.retry {
+                remote.retry = !client.downloads.start(&remote.url);
+            }
+            None
+        }))
+}
+
+/// Refresh the diagnostics and request data for a document whose settings or schema changed.
+fn recheck(uri: &str, document: &mut Document, client: &Client) -> Option<Message> {
+    let path = path_of(uri)?;
+    let (diagnostics, schemas, scans) = diagnostics(uri, &path, &document.text, client);
+    document.scans = scans;
+    document.schemas = schemas;
+    Some(Message::Notification(publish(
+        uri,
+        document.version.clone(),
+        diagnostics,
+    )))
 }
 
 /// An open document: its text and the client's version of it, if it gave one.
@@ -389,6 +588,23 @@ struct Document {
     /// Unlike client versions, this does not restart when a file is reopened.
     revision: u64,
     schemas: BTreeSet<PathBuf>,
+    scans: Scans,
+}
+
+/// Data shared by requests on one document revision. A settings, schema or workspace folder
+/// change empties it. Without file watches it stays as built until the document text changes.
+#[derive(Default)]
+struct Scans {
+    fixes: OnceCell<Option<(Config, Fixed)>>,
+    problems: OnceCell<Vec<Problem>>,
+    editor: OnceCell<Option<EditorSchema>>,
+    remote: Option<RemoteSchema>,
+}
+
+struct RemoteSchema {
+    url: String,
+    /// The worker queue was full when this document asked for a refresh.
+    retry: bool,
 }
 
 /// Keep `documents` in step with an open, change or close, and return the document's new
@@ -420,10 +636,10 @@ fn update(
             .as_str()?
             .to_owned();
             let path = path_of(&uri)?;
-            let (diagnostics, schemas) = if superseded {
+            let (diagnostics, schemas, scans) = if superseded {
                 // Keep the last check's schemas, so their watches stay until the next check.
                 let schemas = documents.get(&uri).map(|document| document.schemas.clone());
-                (Vec::new(), schemas.unwrap_or_default())
+                (Vec::new(), schemas.unwrap_or_default(), Scans::default())
             } else {
                 diagnostics(&uri, &path, &text, client)
             };
@@ -433,6 +649,7 @@ fn update(
                 version: version.clone(),
                 revision: *revision,
                 schemas,
+                scans,
             };
             documents.insert(uri.clone(), document);
             if superseded {
@@ -487,6 +704,16 @@ fn answer(request: &Request, documents: &HashMap<String, Document>, client: &Cli
             };
             code_actions((uri, document), &path, &lines, range, &wants, client)
         }
+        (
+            method @ ("textDocument/completion" | "textDocument/hover"),
+            Some((_, document, path)),
+        ) => assistance::answer(
+            document,
+            &path,
+            params,
+            client,
+            method == "textDocument/hover",
+        ),
         ("textDocument/formatting", Some((_, document, path))) => {
             let lines = Lines::new(&document.text, utf8);
             formatting(&path, &lines, None, &client.roots)
@@ -498,7 +725,11 @@ fn answer(request: &Request, documents: &HashMap<String, Document>, client: &Cli
         }
         // A document the server does not have, or one that is not a file, gets nothing.
         (
-            "textDocument/codeAction" | "textDocument/formatting" | "textDocument/rangeFormatting",
+            "textDocument/codeAction"
+            | "textDocument/completion"
+            | "textDocument/hover"
+            | "textDocument/formatting"
+            | "textDocument/rangeFormatting",
             None,
         ) => Value::Null,
         (method, _) => {
@@ -519,16 +750,30 @@ fn diagnostics(
     path: &Path,
     text: &str,
     client: &Client,
-) -> (Vec<Value>, BTreeSet<PathBuf>) {
+) -> (Vec<Value>, BTreeSet<PathBuf>, Scans) {
     let lines = Lines::new(text, client.utf8);
     let schemas = RefCell::new(BTreeSet::new());
+    let mut remote = None;
     let checked = resolver(path, &client.roots).and_then(|r| {
-        crate::check_file(path, text, r, &|path| {
-            schemas.borrow_mut().insert(settings::lexical(path));
-        })
+        crate::check_file(
+            path,
+            text,
+            r,
+            &|path| {
+                schemas.borrow_mut().insert(settings::lexical(path));
+            },
+            |url, fresh| {
+                remote = Some(client.downloads.selected(url, fresh));
+            },
+        )
     });
     let schemas = schemas.into_inner();
-    let (report, schema_errors) = match checked {
+    let scans = |editor| Scans {
+        editor: OnceCell::from(editor),
+        remote,
+        ..Scans::default()
+    };
+    let ((report, schema_errors), editor) = match checked {
         Ok(checked) => checked,
         Err(error) => {
             return (
@@ -539,11 +784,12 @@ fn diagnostics(
                     "message": error,
                 })],
                 schemas,
+                scans(None),
             );
         }
     };
     let mut diagnostics = Vec::new();
-    for problem in report.problems() {
+    for problem in report.problems().iter().take(client.max_problems) {
         let id = problem.rule().id();
         let mut diagnostic = json!({
             "range": lines.span(problem.offset()..problem.end()),
@@ -563,21 +809,22 @@ fn diagnostics(
         }
         diagnostics.push(diagnostic);
     }
-    for (offset, message, summary) in schema_errors {
-        let (start, end) = frame::one_char(&report, offset);
+    let remaining = client.max_problems - diagnostics.len();
+    for finding in schema_errors.into_iter().take(remaining) {
+        let (start, end) = frame::one_char(&report, finding.offset);
         let mut diagnostic = json!({
             "range": lines.span(start..end),
-            "severity": if summary { 3 } else { 1 },
+            "severity": if finding.summary { 3 } else { 1 },
             "source": "jsonvet",
-            "message": message,
+            "message": finding.message,
         });
-        if !summary {
+        if !finding.summary {
             diagnostic["code"] = json!(sarif::SCHEMA);
             diagnostic["codeDescription"] = json!({ "href": rules::help_uri(sarif::SCHEMA) });
         }
         diagnostics.push(diagnostic);
     }
-    (diagnostics, schemas)
+    (diagnostics, schemas, scans(editor))
 }
 
 /// A resolver for the file at `path` that stops its config search at the workspace folder
@@ -598,9 +845,11 @@ fn resolver(path: &Path, roots: &[PathBuf]) -> Result<Resolver, String> {
 }
 
 /// The checking config for the file at `path`, as a run picks it.
-fn config_for(path: &Path, roots: &[PathBuf]) -> Result<Config, String> {
+fn config_for(path: &Path, text: &str, roots: &[PathBuf]) -> Result<Config, String> {
     let mut resolver = resolver(path, roots)?;
-    Ok(resolver.for_file(path)?.config_for(&path.to_string_lossy()))
+    Ok(resolver
+        .for_file(path)?
+        .config_for(&path.to_string_lossy(), text))
 }
 
 /// A quick fix for each safe fix with a problem in `range`, and one action for them all.
@@ -617,32 +866,24 @@ fn code_actions(
         return json!([]);
     }
     let text = lines.text;
-    let Ok(config) = config_for(path, &client.roots) else {
-        return json!([]);
-    };
-    let Ok(all) = jsonvet::try_fix(text, &config, false, None) else {
+    let fixes = document.scans.fixes.get_or_init(|| {
+        let config = config_for(path, text, &client.roots).ok()?;
+        #[cfg(test)]
+        SCANS.set(SCANS.get() + 1);
+        let all = jsonvet::try_fix(text, &config, false, None).ok()?;
+        Some((config, all))
+    });
+    let Some((config, all)) = fixes else {
         return json!([]);
     };
     let target = (uri, document.version.as_ref().filter(|_| client.versioned));
-    let action = |title: String, kind: &str, offset: Option<usize>, edit: Option<Value>| {
-        let mut action = json!({ "title": title, "kind": kind });
-        if let Some(edit) = edit {
-            action["edit"] = edit;
-        } else {
-            action["data"] = json!({ "uri": uri, "revision": document.revision });
-            if let Some(offset) = offset {
-                action["data"]["offset"] = json!(offset);
-            }
-        }
-        action
-    };
     let mut actions = Vec::new();
     if wants("quickfix") {
-        let report = jsonvet::check(text, &config);
+        let problems = (document.scans.problems)
+            .get_or_init(|| jsonvet::check(text, config).problems().to_vec());
         let in_range = |fix: &&jsonvet::Fix| {
             // The fix's problem may start after it, as a trailing comma's is the bracket after
             // it: the nearest problem of its rule from the fix on, else the fix's own place.
-            let problems = report.problems();
             let from = problems.partition_point(|p| p.offset() < fix.offset);
             let end = problems[from..]
                 .iter()
@@ -657,27 +898,26 @@ fn code_actions(
                 "" => messages::fill("lsp.fix", &[("rule", &fix.rule.id())]),
                 title => title.to_owned(),
             };
-            actions.push(action(
-                title,
-                "quickfix",
-                Some(fix.offset),
-                (!client.resolve)
-                    .then(|| workspace_edits(target, lines, fix.edits.iter().cloned())),
-            ));
+            // A fix's own edits cost little to send, so only fixing all is resolved later.
+            // Assigned, not put in `json!`, which would copy the edit through its serializer.
+            let mut action = json!({ "title": title, "kind": "quickfix" });
+            action["edit"] = workspace_edits(target, lines, fix.edits.iter().cloned());
+            actions.push(action);
         }
     }
     if wants(FIX_ALL) {
-        actions.push(action(
-            messages::text("lsp.fix-all").to_owned(),
-            FIX_ALL,
-            None,
-            (!client.resolve).then(|| workspace_edit(target, lines, &all.text)),
-        ));
+        let mut action = json!({ "title": messages::text("lsp.fix-all"), "kind": FIX_ALL });
+        if client.resolve {
+            action["data"] = json!({ "uri": uri, "revision": document.revision });
+        } else {
+            action["edit"] = workspace_edit(target, lines, &all.text);
+        }
+        actions.push(action);
     }
     Value::Array(actions)
 }
 
-/// Resolve only actions for the same open document revision that produced their offsets.
+/// Resolve fixing all, only for the same open document revision that listed it.
 fn resolve_action(
     request: &Request,
     documents: &HashMap<String, Document>,
@@ -690,14 +930,10 @@ fn resolve_action(
         let uri = data.get("uri")?.as_str()?;
         let path = path_of(uri)?;
         let revision = data.get("revision")?.as_u64()?;
-        let only = match (kind, data.get("offset")) {
-            (FIX_ALL, None | Some(Value::Null)) => None,
-            ("quickfix", Some(offset)) => Some([usize::try_from(offset.as_u64()?).ok()?]),
-            _ => return None,
-        };
-        Some((uri, path, revision, only))
+        (kind == FIX_ALL && data.get("offset").is_none_or(Value::is_null))
+            .then_some((uri, path, revision))
     });
-    let Some((uri, path, revision, only)) = data else {
+    let Some((uri, path, revision)) = data else {
         return Response::new_err(
             request.id.clone(),
             ErrorCode::InvalidParams as i32,
@@ -711,14 +947,9 @@ fn resolve_action(
             "the document changed or was closed".to_owned(),
         );
     };
-    let fixed = config_for(&path, &client.roots).and_then(|config| {
-        jsonvet::try_fix(
-            &document.text,
-            &config,
-            false,
-            only.as_ref().map(<[usize; 1]>::as_slice),
-        )
-        .map_err(|_| "the code action is no longer available".to_owned())
+    let fixed = config_for(&path, &document.text, &client.roots).and_then(|config| {
+        jsonvet::try_fix(&document.text, &config, false, None)
+            .map_err(|_| "the code action is no longer available".to_owned())
     });
     let fixed = match fixed {
         Ok(fixed) => fixed,
@@ -729,15 +960,7 @@ fn resolve_action(
     let lines = Lines::new(&document.text, client.utf8);
     let target = (uri, document.version.as_ref().filter(|_| client.versioned));
     let mut action = params.clone();
-    // A quick fix gets the same edits as when it is listed eagerly; fixing all diffs the text.
-    action["edit"] = match only {
-        Some(_) => workspace_edits(
-            target,
-            &lines,
-            fixed.fixes.iter().flat_map(|fix| fix.edits.iter().cloned()),
-        ),
-        None => workspace_edit(target, &lines, &fixed.text),
-    };
+    action["edit"] = workspace_edit(target, &lines, &fixed.text);
     Response::new_ok(request.id.clone(), action)
 }
 
@@ -776,17 +999,21 @@ fn formatting(
         Ok(resolver) => Mutex::new(resolver),
         Err(_) => return Value::Null,
     };
-    let Ok((config, options)) = format::setup(path, &resolver, &editorconfig::Cache::default())
+    let Ok((config, mut options)) =
+        format::setup(path, text, &resolver, &editorconfig::Cache::default())
     else {
         return Value::Null;
     };
-    let Ok(formatted) = jsonvet::format(text, &config, &options) else {
+    // Sorting moves members across the whole object, which a range cannot hold.
+    options.sort_keys &= range.is_none();
+    let Ok(formatted) = jsonvet::format_file(path, text, &config, &options) else {
         return Value::Null;
     };
     let mut edits = edits(text, &formatted);
     if let Some(range) = range {
         let same = |edits: &[(Range<usize>, &str)]| {
-            jsonvet::format(&apply(text, edits), &config, &options).is_ok_and(|f| f == formatted)
+            jsonvet::format_file(path, &apply(text, edits), &config, &options)
+                .is_ok_and(|f| f == formatted)
         };
         edits = within(text, edits, &range, same);
     }
@@ -874,10 +1101,18 @@ fn edits<'n>(old: &'n str, new: &'n str) -> Vec<(Range<usize>, &'n str)> {
             };
             let head = same(&mut gap.chars().zip(with.chars()));
             let tail = same(&mut gap[head..].chars().rev().zip(with[head..].chars().rev()));
-            edits.push((
-                old_at + head..old_end - tail,
-                &new[new_at + head..new_end - tail],
-            ));
+            let (mut start, mut end) = (old_at + head, old_end - tail);
+            let (mut from, mut to) = (new_at + head, new_end - tail);
+            // No position lies between the CR and LF of a line ending, so take in the CR or the
+            // LF, which both texts share there.
+            let splits = |at: usize| old[..at].ends_with('\r') && old[at..].starts_with('\n');
+            if splits(start) {
+                (start, from) = (start - 1, from - 1);
+            }
+            if splits(end) {
+                (end, to) = (end + 1, to + 1);
+            }
+            edits.push((start..end, &new[from..to]));
         }
         let Some((x, y)) = next else { break };
         (old_at, new_at, i, j) = (olds[x].end, news[y].end, x + 1, y + 1);
@@ -911,6 +1146,7 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 #[cfg(test)]
 thread_local! {
     static TOKENIZED_BYTES: Cell<usize> = const { Cell::new(0) };
+    static SCANS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A text's lines as the protocol counts them, ended by LF, CRLF or a lone CR, to turn byte
@@ -1087,7 +1323,7 @@ fn path_of(uri: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Lines, apply, edits, path_of, serve, uri_of, watch, within};
+    use super::{FIX_ALL, Lines, apply, edits, path_of, serve, uri_of, watch, within};
     use lsp_server::{Connection, Message, Notification, Request, RequestId};
     use serde_json::{Value, json};
     use std::collections::BTreeSet;
@@ -1107,7 +1343,10 @@ mod tests {
             roots: vec![dir.clone()],
             utf8: false,
             versioned: false,
+            hover_markup: super::HoverMarkup::Plaintext,
             resolve: false,
+            max_problems: usize::MAX,
+            downloads: super::Downloads::default(),
         };
         for n in [100, 1_000] {
             let text = format!("[{}]", vec!["[0,]"; n].join(","));
@@ -1116,6 +1355,7 @@ mod tests {
                 version: None,
                 revision: 1,
                 schemas: BTreeSet::new(),
+                scans: super::Scans::default(),
             };
             let lines = Lines::new(&document.text, false);
             super::TOKENIZED_BYTES.set(0);
@@ -1143,6 +1383,63 @@ mod tests {
     }
 
     #[test]
+    fn code_actions_scan_a_revision_once_until_the_settings_change() {
+        let dir = folder("scans-per-revision");
+        let path = dir.join("a.jsonl");
+        let file = uri(&path);
+        let text = "\u{feff}{}\n";
+        let client = super::Client {
+            roots: vec![dir.clone()],
+            utf8: false,
+            versioned: false,
+            hover_markup: super::HoverMarkup::Plaintext,
+            resolve: true,
+            max_problems: usize::MAX,
+            downloads: super::Downloads::default(),
+        };
+        let document = super::Document {
+            text: text.to_owned(),
+            version: None,
+            revision: 1,
+            schemas: BTreeSet::new(),
+            scans: super::Scans::default(),
+        };
+        let lines = Lines::new(text, false);
+        super::SCANS.set(0);
+        for only in [[FIX_ALL; 2], ["quickfix"; 2], ["quickfix", FIX_ALL]] {
+            let wants = |kind: &str| only.contains(&kind);
+            let actions =
+                super::code_actions((&file, &document), &path, &lines, 0..1, &wants, &client);
+            assert_ne!(actions, json!([]));
+        }
+        assert_eq!(super::SCANS.get(), 1);
+        // The server drops what it found when a settings file changes.
+        let (mut client, _) = Client::start(&json!({}));
+        client.open(&file, text);
+        let fixes = |client: &mut Client| {
+            let actions = client.request(
+                "textDocument/codeAction",
+                json!({ "textDocument": { "uri": file }, "range": range((0, 0), (0, 1)) }),
+            );
+            actions.as_array().expect("actions").len()
+        };
+        assert_eq!(fixes(&mut client), 2);
+        std::fs::write(
+            dir.join("jsonvet.toml"),
+            "rules = { byte-order-mark = \"ignore\" }\n",
+        )
+        .expect("config");
+        client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": uri(&dir.join("jsonvet.toml")), "type": 2 }] }),
+        );
+        client.diagnostics();
+        assert_eq!(fixes(&mut client), 0);
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn eager_edits_match_individual_core_fixes() {
         let dir = folder("eager-action-edits");
         std::fs::write(dir.join("jsonvet.toml"), "dialects = [{ files = \"*.json\", dialect = \"json\" }, { files = \"*.jsonl\", dialect = \"jsonl\" }]\n").expect("dialects");
@@ -1156,7 +1453,8 @@ mod tests {
         ] {
             let path = dir.join(name);
             let uri = uri(&path);
-            let config = super::config_for(&path, std::slice::from_ref(&dir)).expect("config");
+            let config =
+                super::config_for(&path, text, std::slice::from_ref(&dir)).expect("config");
             let expected = jsonvet::try_fix(text, &config, false, None).expect("fixes");
             for utf8 in [false, true] {
                 for versioned in [false, true] {
@@ -1164,13 +1462,17 @@ mod tests {
                         roots: vec![dir.clone()],
                         utf8,
                         versioned,
+                        hover_markup: super::HoverMarkup::Plaintext,
                         resolve: false,
+                        max_problems: usize::MAX,
+                        downloads: super::Downloads::default(),
                     };
                     let document = super::Document {
                         text: text.to_owned(),
                         version: Some(json!(7)),
                         revision: 1,
                         schemas: BTreeSet::new(),
+                        scans: super::Scans::default(),
                     };
                     let lines = Lines::new(text, utf8);
                     let actions = super::code_actions(
@@ -1350,6 +1652,797 @@ mod tests {
     }
 
     #[test]
+    fn local_schema_assistance_works_while_json5_is_incomplete() {
+        let dir = folder("schema-assistance");
+        let file = uri(&dir.join("a.json5"));
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{"properties":{"theme":{"title":"Theme","description":"Colour scheme","enum":["dark","light"]}}}"#,
+        )
+        .expect("written");
+        let (mut client, result) = Client::start(&json!({}));
+        assert_eq!(result["capabilities"]["hoverProvider"], true);
+        let text = "{$schema: 's.json', theme: 'da";
+        client.open(&file, text);
+        let ask = |client: &mut Client, method: &str, character: usize| {
+            client.request(
+                method,
+                json!({"textDocument": {"uri": file}, "position": {"line": 0, "character": character}}),
+            )
+        };
+        let items = ask(&mut client, "textDocument/completion", text.len());
+        assert_eq!(items[0]["label"], r#""dark""#);
+        assert_eq!(items[0]["textEdit"]["newText"], r#""dark""#);
+        assert_eq!(items[0]["textEdit"]["range"], range((0, 27), (0, 30)));
+        let hover = ask(&mut client, "textDocument/hover", 21);
+        assert_eq!(hover["contents"]["value"], "Theme\n\nColour scheme");
+        assert_eq!(hover["range"], range((0, 20), (0, 25)));
+        client.stop();
+        std::fs::remove_dir_all(dir).expect("removed");
+    }
+
+    #[test]
+    fn schema_completion_preserves_surrounding_text_and_uses_the_mapped_schema() {
+        let dir = folder("schema-completion");
+        std::fs::write(
+            dir.join("jsonvet.toml"),
+            "schemas = [{ files = '*.jsonc', schema = 's.json' }]\n",
+        )
+        .expect("config");
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{"properties":{"theme":{},"taken":{},"accent":{}}}"#,
+        )
+        .expect("schema");
+        std::fs::write(dir.join("other.json"), r#"{"properties":{"unused":{}}}"#).expect("schema");
+        for utf8 in [false, true] {
+            let capabilities = if utf8 {
+                json!({"general": {"positionEncodings": ["utf-8"]}})
+            } else {
+                json!({})
+            };
+            let (mut client, result) = Client::start(&capabilities);
+            assert_eq!(
+                result["capabilities"]["completionProvider"]["triggerCharacters"],
+                json!(["\"", "'", ":", ","])
+            );
+            for (index, (marked, expected)) in [
+                (
+                    r#"{"$schema":"other.json","😀":0,"\u0074h|":false,"taken":0}"#,
+                    Some(r#"{"$schema":"other.json","😀":0,"theme":false,"taken":0}"#),
+                ),
+                (r#"{ "the|}"#, Some(r#"{ "theme": }"#)),
+                (r#"{ "the|: 0}"#, Some(r#"{ "theme": 0}"#)),
+                (
+                    r#"{ "taken": 0, "theme": 1, |: false}"#,
+                    Some(r#"{ "taken": 0, "theme": 1, "accent": false}"#),
+                ),
+                (r#"{ "taken": 0, "tak|": false}"#, None),
+                (r#"{ "tak|", "taken": 0 }"#, None),
+                (r#"{ /* "the|" */ }"#, None),
+                (r#"{ // "the|"  "#, None),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let (before, after) = marked.split_once('|').expect("cursor");
+                let text = format!("{before}{after}");
+                let file = uri(&dir.join(format!("case-{index}.jsonc")));
+                client.open(&file, &text);
+                let lines = Lines::new(&text, utf8);
+                let items = client.request(
+                    "textDocument/completion",
+                    json!({
+                        "textDocument": {"uri": file}, "position": lines.position(before.len())
+                    }),
+                );
+                if let Some(expected) = expected {
+                    assert_eq!(items.as_array().map(Vec::len), Some(1), "{marked}: {items}");
+                    let edit = &items[0]["textEdit"];
+                    let span = lines.range(edit.get("range"));
+                    assert!(span.start <= before.len() && before.len() <= span.end);
+                    let mut edited = text;
+                    edited.replace_range(span, edit["newText"].as_str().expect("edit"));
+                    assert_eq!(edited, expected, "{marked}");
+                } else {
+                    assert!(items.is_null() || items == json!([]), "{marked}: {items}");
+                }
+            }
+            client.stop();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    const NESTED_ASSISTANCE_SCHEMA: &str = r##"{
+        "$defs":{"setting":{"$anchor":"setting","title":"Setting","description":"An option",
+            "enum":["say \"hello\"","dark",false,4,null,{"a":1}]}},
+        "properties":{
+            "targets":{"additionalProperties":{"items":{"allOf":[
+                {"properties":{"theme":{"$ref":"#setting"}}}
+            ]}}}
+        }
+    }"##;
+
+    #[test]
+    fn schema_assistance_recovers_and_follows_local_refs_into_nested_maps() {
+        let dir = folder("schema-completion-nested");
+        let schema = dir.join("s.json");
+        std::fs::write(&schema, NESTED_ASSISTANCE_SCHEMA).expect("schema");
+        let (mut client, _) = Client::start(&json!({}));
+        for (index, (marked, method, expected)) in [
+            (
+                "{$schema:'s.json', 'tar|: 'dark'}",
+                "completion",
+                Value::Null,
+            ),
+            (
+                "{$schema:'s.json', targets:{dev:[{theme:'d|, 'other':0}]}}",
+                "completion",
+                Value::Null,
+            ),
+            ("{tar|, $schema:'s.json'}", "completion", json!(["targets"])),
+            ("{ |, $schema:'s.json'}", "completion", json!(["targets"])),
+            (
+                "{targets:{dev:[{absent: , th|:false}]}, $schema:'s.json'}",
+                "completion",
+                json!(["theme"]),
+            ),
+            (
+                "{targets:{dev:[{the|me:false}]}, $schema:'s.json'}",
+                "hover",
+                json!("Setting\n\nAn option"),
+            ),
+            (
+                "{$schema:'s.json', targets:{dev:[{theme:'say \"he|'}]}}",
+                "completion",
+                json!([r#""say \"hello\"""#]),
+            ),
+            (
+                "{$schema:'s.json', targets:{dev:[{theme: |}]}}",
+                "completion",
+                json!([
+                    r#""say \"hello\"""#,
+                    r#""dark""#,
+                    "false",
+                    "4",
+                    "null",
+                    r#"{"a":1}"#
+                ]),
+            ),
+            (
+                "{$schema:'s.json', targets:{dev:[{theme:'d|\\\nark'}]}}",
+                "completion",
+                Value::Null,
+            ),
+            (
+                "{$schema:'https://example.invalid/s.json', targets:{dev:[{th|:false}]}}",
+                "completion",
+                Value::Null,
+            ),
+            (
+                "{$schema:'../outside.json', targets:{dev:[{th|:false}]}}",
+                "completion",
+                Value::Null,
+            ),
+            (
+                "{nested:{$schema:'s.json'}, tar|}",
+                "completion",
+                Value::Null,
+            ),
+            (
+                "{$schema:'https://example.invalid/s.json', $schema:'s.json', tar|}",
+                "completion",
+                Value::Null,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (before, after) = marked.split_once('|').expect("cursor");
+            let text = format!("{before}{after}");
+            let file = uri(&dir.join(format!("case-{index}.json5")));
+            client.open(&file, &text);
+            let result = client.request(
+                &format!("textDocument/{method}"),
+                json!({
+                    "textDocument": {"uri": file},
+                    "position": Lines::new(&text, false).position(before.len())
+                }),
+            );
+            let actual = if method == "hover" {
+                result["contents"]["value"].clone()
+            } else if let Some(items) = result.as_array() {
+                json!(items.iter().map(|item| &item["label"]).collect::<Vec<_>>())
+            } else {
+                result
+            };
+            assert_eq!(actual, expected, "{marked}");
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_completion_uses_the_array_index_for_tuple_schemas() {
+        let dir = folder("schema-tuple");
+        let (mut client, _) = Client::start(&json!({}));
+        for (dialect, slots) in [
+            (
+                "https://json-schema.org/draft/2020-12/schema",
+                json!({"prefixItems":[{"enum":["first"]},{"enum":["second"]}], "items":{"enum":[3]}}),
+            ),
+            (
+                "http://json-schema.org/draft-07/schema#",
+                json!({"items":[{"enum":["first"]},{"enum":["second"]}], "additionalItems":{"enum":[3]}}),
+            ),
+        ] {
+            let schema = json!({"$schema": dialect, "properties":{"array": slots}});
+            std::fs::write(dir.join("s.json"), schema.to_string()).expect("schema");
+            for (index, (prefix, expected)) in [
+                ("[", r#""first""#),
+                (r#"["first","#, r#""second""#),
+                (r#"["first","second","#, "3"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let draft = if dialect.ends_with('#') { "old" } else { "new" };
+                let file = uri(&dir.join(format!("{draft}-{index}.jsonc")));
+                let prefix = format!(r#"{{"$schema":"s.json","array":{prefix}"#);
+                let text = format!("{prefix}]}}");
+                client.open(&file, &text);
+                let items = client.request("textDocument/completion", json!({
+                    "textDocument": {"uri": file}, "position": {"line": 0, "character": prefix.len()}
+                }));
+                assert_eq!(items[0]["label"], expected, "{dialect}: {text}");
+            }
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_assistance_refreshes_when_the_schema_changes_on_disk() {
+        let dir = folder("schema-completion-refresh");
+        let schema = dir.join("s.json");
+        let file = uri(&dir.join("a.jsonc"));
+        let (mut client, _) = Client::start(&json!({}));
+        let ask = |client: &mut Client| {
+            client.request(
+                "textDocument/completion",
+                json!({
+                    "textDocument": {"uri": file}, "position": {"line": 0, "character": 23}
+                }),
+            )
+        };
+        std::fs::write(&schema, r#"{"properties":{"old":{}}}"#).expect("schema");
+        client.open(&file, r#"{"$schema":"s.json",   }"#);
+        assert_eq!(ask(&mut client)[0]["label"], "old");
+        std::fs::write(&schema, r#"{"properties":{"new":{}}}"#).expect("schema edited");
+        client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({
+                "changes": [{"uri": uri(&schema), "type": 2}]
+            }),
+        );
+        client.diagnostics();
+        assert_eq!(ask(&mut client)[0]["label"], "new");
+        client.notify(
+            "textDocument/didClose",
+            json!({"textDocument": {"uri": file}}),
+        );
+        client.diagnostics();
+        assert_eq!(ask(&mut client), Value::Null);
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incomplete_document_reuses_its_selection_and_loads_it_once() {
+        let dir = folder("schema-completion-lazy");
+        let schema = dir.join("s.json");
+        let config = dir.join("jsonvet.toml");
+        let file = uri(&dir.join("a.json"));
+        let text = r#"{"$schema":"s.json","mode": }"#;
+        let (mut client, _) = Client::start(&json!({}));
+        std::fs::write(&schema, "not yet a schema").expect("schema");
+        let diagnostics = client.open(&file, text);
+        assert_eq!(
+            diagnostics["diagnostics"]
+                .as_array()
+                .expect("diagnostics")
+                .len(),
+            1
+        );
+        assert_eq!(diagnostics["diagnostics"][0]["code"], "syntax");
+
+        std::fs::write(
+            &config,
+            "schemas = [{ files = '*.json', schema = 'other.json' }]\n",
+        )
+        .expect("config changed but not reported yet");
+        std::fs::write(
+            dir.join("other.json"),
+            r#"{"properties":{"mode":{"enum":["other"]}}}"#,
+        )
+        .expect("configured schema");
+        std::fs::write(
+            &schema,
+            r#"{"properties":{"mode":{"enum":["first"],"title":"First"}}}"#,
+        )
+        .expect("schema becomes usable before the first request");
+        let ask =
+            |client: &mut Client, method: &str, at: usize| {
+                client.request(method, json!({
+                "textDocument": {"uri": file}, "position": Lines::new(text, false).position(at),
+            }))
+            };
+        assert_eq!(
+            ask(&mut client, "textDocument/completion", text.len() - 1)[0]["label"],
+            r#""first""#
+        );
+        std::fs::write(
+            &schema,
+            r#"{"properties":{"mode":{"enum":["second"],"title":"Second"}}}"#,
+        )
+        .expect("schema edit not reported yet");
+        let key = text.find("mode").expect("key");
+        assert_eq!(
+            ask(&mut client, "textDocument/hover", key)["contents"]["value"],
+            "First"
+        );
+
+        client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({
+                "changes": [{"uri": uri(&config), "type": 1}],
+            }),
+        );
+        client.diagnostics();
+        assert_eq!(
+            ask(&mut client, "textDocument/completion", text.len() - 1)[0]["label"],
+            r#""other""#
+        );
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deferred_schema_must_still_be_inside_the_workspace_when_it_loads() {
+        let dir = folder("schema-deferred-confinement");
+        let workspace = dir.join("workspace");
+        std::fs::create_dir(&workspace).expect("workspace");
+        let schema = workspace.join("s.json");
+        let outside = dir.join("other.json");
+        std::fs::write(&schema, "{}").expect("schema");
+        std::fs::write(&outside, r#"{"properties":{"mode":{"enum":["other"]}}}"#)
+            .expect("outside schema");
+        let (mut client, _) = Client::start_with(json!({
+            "rootUri": uri_of(&workspace),
+            "capabilities": {}
+        }));
+        let file = uri(&workspace.join("a.json"));
+        let text = r#"{"$schema":"s.json","mode": }"#;
+        client.open(&file, text);
+        std::fs::remove_file(&schema).expect("remove original schema");
+        std::os::unix::fs::symlink(&outside, &schema).expect("retarget schema path");
+        let result = client.request(
+            "textDocument/completion",
+            json!({
+                "textDocument": {"uri": file}, "position": {"line": 0, "character": text.len() - 1},
+            }),
+        );
+        assert_eq!(result, Value::Null);
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_queries_agree_on_ref_siblings_by_draft() {
+        let dir = folder("schema-ref-siblings");
+        let (mut client, _) = Client::start(&json!({}));
+        for (draft, expected_title, expected_values) in [
+            (
+                "http://json-schema.org/draft-07/schema#",
+                "Referenced",
+                json!(["\"a\"", "\"b\""]),
+            ),
+            (
+                "https://json-schema.org/draft/2020-12/schema",
+                "Sibling\n\n---\n\nReferenced",
+                json!(["\"b\""]),
+            ),
+        ] {
+            let schema = json!({
+                "$schema": draft,
+                "definitions": {"options": {"title": "Referenced", "enum": ["a", "b"]}},
+                "properties": {"mode": {"$ref": "#/definitions/options", "title": "Sibling", "enum": ["b"]}}
+            });
+            std::fs::write(dir.join("s.json"), schema.to_string()).expect("schema");
+            let file = uri(&dir.join(if draft.ends_with('#') {
+                "old.json"
+            } else {
+                "new.json"
+            }));
+            let text = r#"{"$schema":"s.json","mode": }"#;
+            client.open(&file, text);
+            let ask = |client: &mut Client, method: &str, character: usize| {
+                client.request(method, json!({
+                    "textDocument": {"uri": file}, "position": {"line": 0, "character": character},
+                }))
+            };
+            let hover = ask(
+                &mut client,
+                "textDocument/hover",
+                text.find("mode").expect("key"),
+            );
+            assert_eq!(hover["contents"]["value"], expected_title, "{draft}");
+            let completions = ask(&mut client, "textDocument/completion", text.len() - 1);
+            let items = completions.as_array().expect("completions");
+            assert_eq!(
+                json!(items.iter().map(|item| &item["label"]).collect::<Vec<_>>()),
+                expected_values,
+                "{draft}"
+            );
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_review_keeps_edits_local_and_matches_bare_enum_values() {
+        let dir = folder("review-edits");
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{"properties":{"theme":{"enum":["dark","urn:one","urn:two"]},"field:kind":{},"note":{}}}"#,
+        )
+        .expect("schema");
+        let (mut client, _) = Client::start(&json!({}));
+        for (i, (marked, edit, trailing)) in [
+            ("'th|: ':dark'}", None, ""),
+            ("'th|: [':dark']}", None, ""),
+            ("theme:'d|, ',other':0}", None, ""),
+            ("'th|': ':dark'}", Some("\"theme\""), ": ':dark'}"),
+            ("theme:'d|', ',other':0}", Some("\"dark\""), ", ',other':0}"),
+            ("theme: da|}", Some("\"dark\""), "}"),
+            ("theme: 'urn|:one'}", Some("\"urn:one\""), "}"),
+            ("'fi|eld:kind': 1}", Some("\"field:kind\""), ": 1}"),
+            (
+                "'fi|eld:old': 1, note:}",
+                Some("\"field:kind\""),
+                ": 1, note:}",
+            ),
+            ("theme:'urn|:ol', note:}", Some("\"urn:one\""), ", note:}"),
+            (
+                r#""th|":0,"note":"theme":1}"#,
+                Some("\"theme\""),
+                r#":0,"note":"theme":1}"#,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (before, after) = marked.split_once('|').expect("cursor");
+            let before = format!("{{$schema:'s.json', {before}");
+            let text = format!("{before}{after}");
+            let file = uri(&dir.join(format!("case-{i}.json5")));
+            client.open(&file, &text);
+            let result = client.request("textDocument/completion", json!({
+                "textDocument": {"uri": file}, "position": {"line": 0, "character": before.len()}
+            }));
+            assert_eq!(
+                result[0]["textEdit"]["newText"].as_str(),
+                edit,
+                "{marked}: {result}"
+            );
+            if marked.starts_with("theme:") && edit.is_some() {
+                assert_eq!(result[0]["kind"], 12);
+            }
+            if let Some(expected) = edit {
+                let span = Lines::new(&text, false).range(result[0]["textEdit"].get("range"));
+                assert_eq!(&text[span.end..], trailing, "{marked}: {expected}");
+            }
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_completion_inserts_a_key_before_an_existing_member() {
+        let dir = folder("schema-key-insertion");
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{"properties":{"theme":{},"size":{}}}"#,
+        )
+        .expect("schema");
+        let (mut client, _) = Client::start(&json!({}));
+        for (extension, key, newline) in [
+            ("json", "\"th|\"", "\n"),
+            ("jsonc", "\"th|\"", "\r\n"),
+            ("jwcc", "\"th|\"", "\n"),
+            ("json5", "th|", "\n"),
+        ] {
+            let (before, after) = key.split_once('|').expect("cursor");
+            let opening = format!("{{\"$schema\":\"s.json\",{newline}  ");
+            let rest = format!("{newline}  \"size\": 1{newline}}}");
+            let mut text = format!("{opening}{before}{after}{rest}");
+            let file = uri(&dir.join(format!("a.{extension}")));
+            client.open(&file, &text);
+            let lines = Lines::new(&text, false);
+            let result = client.request(
+                "textDocument/completion",
+                json!({
+                    "textDocument": {"uri": file},
+                    "position": lines.position(opening.len() + before.len())
+                }),
+            );
+            assert_eq!(result[0]["label"], "theme", "{extension}: {result}");
+            let edit = &result[0]["textEdit"];
+            let span = lines.range(edit.get("range"));
+            text.replace_range(span, edit["newText"].as_str().expect("edit"));
+            assert_eq!(text, format!("{opening}\"theme\": {rest}"));
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_completion_does_not_treat_false_alternatives_as_unconstrained() {
+        let dir = folder("schema-false-alternative");
+        let mut client = Client::start(&json!({})).0;
+        for keyword in ["anyOf", "oneOf"] {
+            std::fs::write(
+                dir.join("s.json"),
+                json!({"properties":{"mode":{"allOf":[
+                    {"enum":["a","b"]},
+                    {(keyword):[false,{"enum":["b"]}]}
+                ]}}})
+                .to_string(),
+            )
+            .expect("schema");
+            let text = r#"{"$schema":"s.json","mode": }"#;
+            let file = uri(&dir.join(format!("{keyword}.json")));
+            client.open(&file, text);
+            let items = client.request(
+                "textDocument/completion",
+                json!({
+                    "textDocument": {"uri": file},
+                    "position": Lines::new(text, false).position(text.len() - 1)
+                }),
+            );
+            let labels: Vec<_> = items
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|item| &item["label"])
+                .collect();
+            assert_eq!(labels, [&json!("\"b\"")], "{keyword}");
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn object_enum_completion_ranks_values_by_known_siblings_without_hiding_any() {
+        let dir = folder("schema-object-enum");
+        std::fs::write(
+            dir.join("jsonvet.toml"),
+            "schemas = [{ files = '*.json5', schema = 's.json' }]\n",
+        )
+        .expect("config");
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{
+                "allOf": [{"enum": [
+                    {"tier": 16, "mode": "remote", "v": 1},
+                    {"tier": 1, "mode": "local", "v": 1},
+                    {"tier": 1, "mode": "other", "v": 1}
+                ]}],
+                "properties": {"mode": {"enum": ["local", "remote", "other"]}}
+            }"#,
+        )
+        .expect("schema");
+        let (mut client, _) = Client::start(&json!({}));
+        // `*` marks the preselected value, `-` a value the other members rule out.
+        let pad = format!("pad: ['{}']", "x".repeat(17_000));
+        let all = &["local", "remote", "other"][..];
+        let tier_1 = &["local*", "other", "remote-"][..];
+        for (index, (marked, expected)) in [
+            ("{mode: |}".to_owned(), all),
+            (
+                "{tier: 0x10, mode: |}".to_owned(),
+                &["remote*", "local-", "other-"],
+            ),
+            ("{mode: |, tier: 1}".to_owned(), tier_1),
+            ("{tier: 1, mode: |'remote'}".to_owned(), tier_1),
+            ("{tier: 1.0, mode: |}".to_owned(), tier_1),
+            ("{mode: |, tier: }".to_owned(), all),
+            ("{tier: 9, mode: |}".to_owned(), all),
+            ("{v: 1, mode: |}".to_owned(), all),
+            ("{tier: 1, tier: 16, mode: |}".to_owned(), all),
+            // A typed prefix still reaches a value the siblings rule out.
+            ("{tier: 1, mode: 'rem|'}".to_owned(), &["remote-"]),
+            // Only direct scalar members count, and lossy text is no evidence.
+            ("{x: {tier: 1}, mode: |}".to_owned(), all),
+            (r"{tier: 1, v: '\uD800', mode: |}".to_owned(), tier_1),
+            (r"{tier: 1, '\uD800': 2, mode: |}".to_owned(), tier_1),
+            // Text a syntax error or the context window hides can only reorder, never hide.
+            ("{tier: 1, x: , tier: 16, mode: |}".to_owned(), tier_1),
+            (format!("{{mode: |, tier: 1, {pad}}}"), all),
+            (format!("{{tier: 1, {pad}, mode: |}}"), all),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (before, after) = marked.split_once('|').expect("cursor");
+            let file = uri(&dir.join(format!("case-{index}.json5")));
+            client.open(&file, &format!("{before}{after}"));
+            let result = client.request("textDocument/completion", json!({
+                "textDocument": {"uri": file}, "position": {"line": 0, "character": before.len()},
+            }));
+            let items = result.as_array().expect("completions");
+            let values: Vec<_> = items
+                .iter()
+                .map(|item| {
+                    let label = item["label"].as_str().expect("label").trim_matches('"');
+                    let mark = match (&item["preselect"], &item["detail"]) {
+                        (Value::Bool(true), Value::Null) => "*",
+                        (Value::Null, Value::String(_)) => "-",
+                        (Value::Null, Value::Null) => "",
+                        _ => panic!("{item}"),
+                    };
+                    format!("{label}{mark}")
+                })
+                .collect();
+            assert_eq!(values, expected, "{marked:.60}: {result:.300}");
+            let order: Vec<_> = items.iter().map(|item| item["sortText"].as_str()).collect();
+            assert!(
+                order.windows(2).all(|pair| pair[0] < pair[1]),
+                "{marked:.60}"
+            );
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn object_enum_ranking_stops_at_the_work_budget_and_keeps_every_value() {
+        let dir = folder("schema-object-enum-budget");
+        std::fs::write(
+            dir.join("jsonvet.toml"),
+            "schemas = [{ files = '*.json5', schema = 's.json' }]\n",
+        )
+        .expect("config");
+        // 1,000 entries checked against 1,000 siblings exceed the 1,000,000 work units.
+        let keys: serde_json::Map<_, _> = (0..1000).map(|i| (format!("k{i}"), json!(0))).collect();
+        let mut fitting = keys.clone();
+        fitting.insert("mode".into(), json!("a"));
+        let mut entries = vec![Value::Object(fitting)];
+        entries.extend((1..1000).map(|_| json!({"mode": "b"})));
+        std::fs::write(dir.join("s.json"), json!({"enum": entries}).to_string()).expect("schema");
+        let members: Vec<_> = keys.keys().map(|key| format!("{key}: 0")).collect();
+        let before = format!("{{{}, mode: ", members.join(", "));
+        let (mut client, _) = Client::start(&json!({}));
+        let file = uri(&dir.join("a.json5"));
+        client.open(&file, &format!("{before}}}"));
+        let result = client.request(
+            "textDocument/completion",
+            json!({
+                "textDocument": {"uri": file}, "position": {"line": 0, "character": before.len()},
+            }),
+        );
+        let items = result.as_array().expect("completions");
+        let labels: Vec<_> = items.iter().map(|item| &item["label"]).collect();
+        assert_eq!(labels, [&json!("\"a\""), &json!("\"b\"")]);
+        assert!(
+            items.iter().all(|item| item.get("preselect").is_none()),
+            "{result}"
+        );
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn enum_completion_works_outside_any_object() {
+        let dir = folder("schema-root-enum");
+        std::fs::write(
+            dir.join("jsonvet.toml"),
+            "schemas = [{ files = '*.json5', schema = 's.json' }]\n",
+        )
+        .expect("config");
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{"anyOf": [{"enum": ["x", "y"]}, {"items": {"enum": [1, 2]}}]}"#,
+        )
+        .expect("schema");
+        let (mut client, _) = Client::start(&json!({}));
+        for (index, (marked, expected)) in [("|", &["\"x\"", "\"y\""][..]), ("[1, |]", &["1", "2"])]
+            .into_iter()
+            .enumerate()
+        {
+            let (before, after) = marked.split_once('|').expect("cursor");
+            let file = uri(&dir.join(format!("case-{index}.json5")));
+            client.open(&file, &format!("{before}{after}"));
+            let result = client.request("textDocument/completion", json!({
+                "textDocument": {"uri": file}, "position": {"line": 0, "character": before.len()},
+            }));
+            let labels: Vec<_> = result
+                .as_array()
+                .expect("completions")
+                .iter()
+                .map(|item| item["label"].as_str().expect("label"))
+                .collect();
+            assert_eq!(labels, expected, "{marked}: {result}");
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn schema_review_combines_enum_constraints_and_negotiates_coherent_hover() {
+        let dir = folder("review-combinators");
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{
+            "allOf":[{"properties":{"mode":{"enum":[1,"shared","alpha"]}}}],
+            "properties":{"mode":{"anyOf":[
+                {"title":"*Alpha*","enum":[1.0,"shared","beta"]},
+                {"description":"Only in the other branch","enum":["gamma"]}
+            ]}}
+        }"#,
+        )
+        .expect("schema");
+        let text = "{$schema:'s.json', mode: }";
+        let file = uri(&dir.join("a.json5"));
+        for (formats, kind, expected) in [
+            (
+                json!(["markdown"]),
+                "markdown",
+                "\\*Alpha\\*\n\n---\n\nOnly in the other branch",
+            ),
+            (
+                json!(["plaintext", "markdown"]),
+                "plaintext",
+                "*Alpha*\n\n---\n\nOnly in the other branch",
+            ),
+        ] {
+            let (mut client, _) = Client::start(&json!({
+                "textDocument": {"hover": {"contentFormat": formats}}
+            }));
+            client.open(&file, text);
+            let ask = |client: &mut Client, method: &str, at: usize| {
+                client.request(
+                    method,
+                    json!({
+                        "textDocument": {"uri": file}, "position": {"line": 0, "character": at}
+                    }),
+                )
+            };
+            let items = ask(&mut client, "textDocument/completion", text.len() - 1);
+            let labels: Vec<_> = items
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|v| &v["label"])
+                .collect();
+            assert!(
+                labels == [&json!("1"), &json!("\"shared\"")]
+                    || labels == [&json!("1.0"), &json!("\"shared\"")],
+                "{labels:?}"
+            );
+            let hover = ask(
+                &mut client,
+                "textDocument/hover",
+                text.find("mode").expect("key") + 1,
+            );
+            assert_eq!(hover["contents"], json!({"kind": kind, "value": expected}));
+            client.stop();
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn diagnostics_come_on_open_and_change_and_go_on_close() {
         let dir = folder("diagnostics");
         let file = uri(&dir.join("a.json"));
@@ -1389,6 +2482,53 @@ mod tests {
     }
 
     #[test]
+    fn recovered_syntax_diagnostics_use_utf16_ranges() {
+        let dir = folder("recovered-syntax");
+        let (client, result) = Client::start(&json!({}));
+        assert_eq!(result["capabilities"]["positionEncoding"], "utf-16");
+        let published = client.open(&uri(&dir.join("a.json")), r#"["😀", ?, 7, ?]"#);
+        let diagnostics = published["diagnostics"].as_array().expect("diagnostics");
+        assert_eq!(diagnostics.len(), 2);
+        for (diagnostic, column) in diagnostics.iter().zip([7, 13]) {
+            assert_eq!(diagnostic["code"], "syntax");
+            assert_eq!(diagnostic["range"], range((0, column), (0, column + 1)));
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_unsaved_jsonc_modeline_applies_to_diagnostics_fixes_and_formatting() {
+        let dir = folder("jsonc-modeline");
+        let file = uri(&dir.join("a.json"));
+        let (mut client, _) = Client::start(&json!({}));
+        let text = "// -*- jsonc -*-\n[1,]";
+        let published = client.open(&file, text);
+        assert_eq!(published["diagnostics"][0]["code"], "syntax");
+        let actions = client.request(
+            "textDocument/codeAction",
+            json!({ "textDocument": { "uri": file }, "range": range((1, 2), (1, 3)),
+                "context": { "only": ["quickfix"] } }),
+        );
+        assert_eq!(actions.as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            client.request(
+                "textDocument/formatting",
+                json!({ "textDocument": { "uri": file }, "options": {} }),
+            ),
+            Value::Null
+        );
+        client.notify(
+            "textDocument/didChange",
+            json!({ "textDocument": { "uri": file, "version": 2 },
+                "contentChanges": [{ "text": "[1,]" }] }),
+        );
+        assert_eq!(client.diagnostics()["diagnostics"], json!([]));
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn every_diagnostic_is_published() {
         let dir = folder("all-diagnostics");
         let (client, _) = Client::start(&json!({}));
@@ -1419,7 +2559,7 @@ mod tests {
     }
 
     #[test]
-    fn every_quick_fix_is_listed_and_edits_are_resolved_on_demand() {
+    fn quick_fixes_come_with_their_edits_and_fixing_all_is_resolved_on_demand() {
         let dir = folder("lazy-actions");
         for versioned in [false, true] {
             let (mut client, result) = Client::start(&json!({
@@ -1445,35 +2585,29 @@ mod tests {
                 );
                 let actions = actions.as_array().expect("actions");
                 assert_eq!(actions.len(), count + 1);
-                assert!(actions.iter().all(|a| a.get("edit").is_none()));
-                for (index, action) in actions[..count].iter().enumerate() {
-                    assert_eq!(action["data"]["offset"], 3 + 5 * index);
-                }
-                for index in [0, count - 1, count] {
-                    let resolved = client.request("codeAction/resolve", actions[index].clone());
-                    assert_eq!(resolved["title"], actions[index]["title"]);
-                    assert_eq!(resolved["kind"], actions[index]["kind"]);
-                    assert_eq!(resolved["data"], actions[index]["data"]);
+                assert!(actions[..count].iter().all(|a| a.get("data").is_none()));
+                assert!(actions[count].get("edit").is_none());
+                let edits_of = |action: &Value| {
                     let edits = if versioned {
-                        let edit = &resolved["edit"]["documentChanges"][0];
+                        let edit = &action["edit"]["documentChanges"][0];
                         assert_eq!(edit["textDocument"], json!({ "uri": file, "version": 1 }));
                         &edit["edits"]
                     } else {
-                        &resolved["edit"]["changes"][&file]
+                        &action["edit"]["changes"][&file]
                     };
-                    let edits = parse_edits(&text, edits);
-                    let expected = if index == count {
-                        text.replace(",]", "]")
-                    } else {
-                        let at = 3 + 5 * index;
-                        format!("{}{}", &text[..at], &text[at + 1..])
-                    };
-                    assert_eq!(apply_owned(&text, &edits), expected);
+                    apply_owned(&text, &parse_edits(&text, edits))
+                };
+                for index in [0, count - 1] {
+                    let at = 3 + 5 * index;
+                    let expected = format!("{}{}", &text[..at], &text[at + 1..]);
+                    assert_eq!(edits_of(&actions[index]), expected);
                 }
+                let resolved = client.request("codeAction/resolve", actions[count].clone());
+                assert_eq!(resolved["title"], actions[count]["title"]);
+                assert_eq!(resolved["kind"], actions[count]["kind"]);
+                assert_eq!(resolved["data"], actions[count]["data"]);
+                assert_eq!(edits_of(&resolved), text.replace(",]", "]"));
                 let mut all = actions[count].clone();
-                all["data"].as_object_mut().expect("data").remove("offset");
-                let resolved = client.request("codeAction/resolve", all.clone());
-                assert!(resolved.get("edit").is_some());
                 all["data"]["offset"] = Value::Null;
                 let resolved = client.request("codeAction/resolve", all);
                 assert!(resolved.get("edit").is_some());
@@ -1561,20 +2695,26 @@ mod tests {
             "dataSupport":true, "resolveSupport":{"properties":["edit"]},
         }}}));
         let file = uri(&dir.join("a.jsonl"));
-        client.open(&file, "\u{feff}{}");
+        client.open(&file, "\u{feff}{}\n");
         let actions = client.request(
             "textDocument/codeAction",
             json!({
                 "textDocument": { "uri": file }, "range": range((0, 0), (0, 3)),
             }),
         );
-        let action = actions[0].clone();
+        let action = actions
+            .as_array()
+            .and_then(|a| a.last())
+            .expect("fix all")
+            .clone();
+        assert_eq!(action["kind"], FIX_ALL);
         for malformed in [
             Value::Null,
-            json!({"title":"Fix", "kind":"quickfix", "data":{"uri":file,"revision":action["data"]["revision"],"offset":true}}),
-            json!({"title":"Fix", "kind":"quickfix", "data":{"uri":file,"revision":action["data"]["revision"],"offset":null}}),
+            // Quick fixes come with their edits, so none is resolved.
+            json!({"title":"Fix", "kind":"quickfix", "data":{"uri":file,"revision":action["data"]["revision"],"offset":0}}),
             json!({"title":"Fix", "kind":"quickfix", "data":{"uri":file,"revision":action["data"]["revision"]}}),
-            json!({"title":"Fix", "kind":"quickfix", "data":{"uri":"https://example.org/a.jsonl","revision":action["data"]["revision"],"offset":0}}),
+            json!({"title":"Fix", "kind":"source.fixAll.jsonvet", "data":{"uri":"https://example.org/a.jsonl","revision":action["data"]["revision"]}}),
+            json!({"title":"Fix", "kind":"source.fixAll.jsonvet", "data":{"uri":file,"revision":true}}),
             json!({"title":"Fix", "kind":"source.fixAll.jsonvet", "data":{"uri":file,"revision":action["data"]["revision"],"offset":0}}),
         ] {
             assert_eq!(
@@ -1582,12 +2722,6 @@ mod tests {
                 Err(-32602)
             );
         }
-        let mut unavailable = action.clone();
-        unavailable["data"]["offset"] = json!(1);
-        assert_eq!(
-            client.try_request("codeAction/resolve", unavailable),
-            Err(-32803)
-        );
         std::fs::write(
             dir.join("jsonvet.toml"),
             "rules = { byte-order-mark = \"ignore\" }\n",
@@ -1606,7 +2740,7 @@ mod tests {
         client.notify(
             "textDocument/didChange",
             json!({
-                "textDocument": {"uri":file,"version":2}, "contentChanges":[{"text":"\u{feff}{}"}],
+                "textDocument": {"uri":file,"version":2}, "contentChanges":[{"text":"\u{feff}{}\n"}],
             }),
         );
         client.diagnostics();
@@ -1623,7 +2757,7 @@ mod tests {
             client.try_request("codeAction/resolve", action.clone()),
             Err(-32801)
         );
-        client.open(&file, "\u{feff}{}");
+        client.open(&file, "\u{feff}{}\n");
         assert_eq!(
             client.try_request("codeAction/resolve", action),
             Err(-32801)
@@ -1654,6 +2788,79 @@ mod tests {
         );
         assert!(diagnostics[100].get("code").is_none());
         client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_diagnostic_limit_counts_rule_and_schema_findings_together() {
+        let dir = folder("diagnostic-limit-schema");
+        std::fs::write(
+            dir.join("s.json"),
+            r#"{"properties":{"a":{"type":"string"},"b":{"type":"string"}}}"#,
+        )
+        .expect("schema");
+        std::fs::write(
+            dir.join("jsonvet.toml"),
+            "schemas = [{ files = \"a.json\", schema = \"s.json\" }]\n",
+        )
+        .expect("config");
+        let file = uri(&dir.join("a.json"));
+        let (client, _) =
+            Client::start_with(json!({ "initializationOptions": { "maxProblems": 2 } }));
+        let published = client.open(&file, r#"{"a":1,"a":2,"b":3}"#);
+        let diagnostics = published["diagnostics"].as_array().expect("diagnostics");
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0]["code"], "duplicate-key");
+        assert_eq!(diagnostics[1]["code"], "schema");
+        client.notify(
+            "workspace/didChangeWatchedFiles",
+            json!({ "changes": [{ "uri": uri(&dir.join("s.json")), "type": 2 }] }),
+        );
+        assert_eq!(client.diagnostics(), published);
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_diagnostic_limit_keeps_quick_fixes_for_unpublished_findings() {
+        let dir = folder("diagnostic-limit-fixes");
+        let file = uri(&dir.join("a.jsonl"));
+        let (mut client, _) =
+            Client::start_with(json!({ "initializationOptions": { "maxProblems": 1 } }));
+        let published = client.open(&file, "\u{feff}{\"a\":1}");
+        let diagnostics = published["diagnostics"].as_array().expect("diagnostics");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0]["code"], "byte-order-mark");
+        let actions = client.request(
+            "textDocument/codeAction",
+            json!({ "textDocument": { "uri": file }, "range": range((0, 0), (0, 8)),
+                "context": { "only": ["quickfix", FIX_ALL] } }),
+        );
+        assert!(actions.as_array().expect("actions").iter().any(|action| {
+            action["title"] == "Add the final newline"
+                && action["edit"]["changes"][file.as_str()][0]["newText"] == "\n"
+        }));
+        assert!(actions.as_array().expect("actions").iter().any(|action| {
+            action["kind"] == FIX_ALL
+                && action["edit"]["changes"][file.as_str()]
+                    .as_array()
+                    .is_some_and(|edits| edits.len() == 2)
+        }));
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn zero_and_invalid_diagnostic_limits_are_unlimited() {
+        let dir = folder("invalid-diagnostic-limit");
+        let file = uri(&dir.join("a.jsonl"));
+        for max in [json!(0), json!(-1), json!(1.5), json!("1"), Value::Null] {
+            let (client, _) =
+                Client::start_with(json!({ "initializationOptions": { "maxProblems": max } }));
+            let published = client.open(&file, "\u{feff}{}");
+            assert_eq!(published["diagnostics"].as_array().map(Vec::len), Some(2));
+            client.stop();
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2005,6 +3212,17 @@ mod tests {
     }
 
     #[test]
+    fn a_nearby_position_counts_only_the_gap_from_its_cached_position() {
+        let text = "é😀a".repeat(10_000);
+        let lines = Lines::new(&text, false);
+        let before = 7 * 9_000;
+        assert_eq!(lines.position(before)["character"], 4 * 9_000);
+        let counted = lines.counted.get();
+        assert_eq!(lines.position(before + 7)["character"], 4 * 9_001);
+        assert_eq!(lines.counted.get() - counted, 7);
+    }
+
+    #[test]
     fn positions_on_short_lines_do_not_count_unrelated_earlier_lines() {
         let tail = "a😀é";
         let text = format!("{}\n{tail}", "é".repeat(524_288));
@@ -2134,6 +3352,127 @@ mod tests {
     }
 
     #[test]
+    fn cli_and_editor_agree_on_safe_fixes() {
+        let dir = folder("edit-safety");
+        let path = dir.join("a.jsonl");
+        let file = uri(&path);
+        let text = "{\"a\": 1, \"a\": 2,}\n";
+        let fixed = "{\"a\": 1, \"a\": 2}\n";
+        let (mut client, _) = Client::start(&json!({}));
+        let actions = |client: &mut Client, diagnostics: &Value| {
+            client.request(
+                "textDocument/codeAction",
+                json!({
+                    "textDocument": { "uri": file },
+                    "range": range((0, 0), (3, 0)),
+                    "context": { "diagnostics": diagnostics },
+                }),
+            )
+        };
+        let cli = |flags: &[&str]| {
+            crate::run_with(
+                flags
+                    .iter()
+                    .map(std::ffi::OsString::from)
+                    .chain([path.clone().into()]),
+                false,
+                crate::Terminal::default(),
+                Vec::new(),
+            )
+        };
+        std::fs::write(&path, text).expect("fixture written");
+        let published = client.open(&file, text);
+        let result = actions(&mut client, &published["diagnostics"]);
+        let result = result.as_array().expect("actions");
+        assert_eq!(result.len(), 2, "one quick fix and fix all: {result:?}");
+        assert_eq!(result[0]["kind"], "quickfix");
+        assert_eq!(result[1]["kind"], FIX_ALL);
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+        assert_eq!(cli(&["--fix"]), Ok(1), "the duplicate key remains");
+        let written = std::fs::read_to_string(&path).expect("fixed file");
+        assert_eq!(written, fixed);
+        for action in result {
+            let edits = parse_edits(text, &action["edit"]["changes"][&file]);
+            assert_eq!(apply_owned(text, &edits), written);
+        }
+        assert_eq!(cli(&["--fix", "--unsafe-fixes"]), Ok(0));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("file"),
+            "{\"a\": 2}\n"
+        );
+
+        // Checking reports all three records, but the bad record prevents fixing either comma.
+        let text = "[1,]\n?\n[2,]\n";
+        std::fs::write(&path, text).expect("fixture written");
+        client.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": file, "version": 2 },
+                "contentChanges": [{ "text": text }],
+            }),
+        );
+        let published = client.diagnostics();
+        let diagnostics = &published["diagnostics"];
+        let items = diagnostics.as_array().expect("diagnostics");
+        let expected = [
+            range((0, 3), (0, 4)),
+            range((1, 0), (1, 1)),
+            range((2, 3), (2, 4)),
+        ];
+        assert_eq!(items.len(), expected.len());
+        for (item, expected) in items.iter().zip(expected) {
+            assert_eq!(item["code"], "syntax");
+            assert_eq!(item["range"], expected);
+        }
+        assert_eq!(actions(&mut client, diagnostics), json!([]));
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+        assert_eq!(cli(&["--fix"]), Ok(1));
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+        assert_eq!(cli(&["--fix", "--unsafe-fixes"]), Ok(1));
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cli_and_editor_refuse_to_retarget_a_suppression() {
+        let dir = folder("sort-edit-safety");
+        std::fs::write(
+            dir.join("jsonvet.toml"),
+            "[rules]\ninvalid-number = \"warning\"\n[format]\nsort-keys = true\n",
+        )
+        .expect("settings written");
+        let path = dir.join("a.json5");
+        let file = uri(&path);
+        let text = "{\n// jsonvet-ignore invalid-number\nb: 1e999,\na: 2e999\n}";
+        std::fs::write(&path, text).expect("fixture written");
+        let (mut client, _) = Client::start(&json!({}));
+        client.open(&file, text);
+        assert_eq!(
+            client.request(
+                "textDocument/formatting",
+                json!({
+                    "textDocument": { "uri": file }, "options": {},
+                })
+            ),
+            Value::Null
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+        assert_eq!(
+            crate::run_with(
+                ["fmt".into(), path.clone().into()],
+                false,
+                crate::Terminal::default(),
+                Vec::new()
+            ),
+            Ok(1)
+        );
+        assert_eq!(std::fs::read_to_string(&path).expect("file"), text);
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn formatting_gives_what_fmt_gives() {
         let dir = folder("formatting");
         std::fs::write(
@@ -2244,6 +3583,34 @@ mod tests {
     }
 
     #[test]
+    fn whole_file_formatting_sorts_keys_and_range_formatting_does_not() {
+        let dir = folder("sort-keys");
+        std::fs::write(dir.join("jsonvet.toml"), "[format]\nsort-keys = true\n").expect("written");
+        let file = uri(&dir.join("a.jsonc"));
+        let (mut client, _) = Client::start(&json!({}));
+        let text = "{\n\"b\":   1,\n\"a\":  2\n}\n";
+        client.open(&file, text);
+        let mut format = |method, range: Option<Value>| {
+            let mut params = json!({ "textDocument": { "uri": file }, "options": {} });
+            if let Some(range) = range {
+                params["range"] = range;
+            }
+            let result = client.request(method, params);
+            apply_owned(text, &parse_edits(text, &result))
+        };
+        assert_eq!(
+            format("textDocument/formatting", None),
+            "{\n  \"a\": 2,\n  \"b\": 1\n}\n"
+        );
+        assert_eq!(
+            format("textDocument/rangeFormatting", Some(range((0, 0), (4, 0)))),
+            "{\n  \"b\": 1,\n  \"a\": 2\n}\n"
+        );
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_range_keeps_only_edits_that_leave_the_document_whole() {
         // The formatter moves the first comma before the comment: one edit adds it there and
         // one drops it after. A range with only the second keeps the white space edit alone.
@@ -2324,6 +3691,9 @@ mod tests {
         }
         assert_eq!(edits("[1,2]", "[1, 2]"), [(3..3, " ")]);
         assert_eq!(edits("é  ü", "é ü"), [(3..4, "")]);
+        // A lone CR is a line ending of its own; only a CRLF is kept whole.
+        assert_eq!(edits("[1,\r2]", "[1,\r 2]"), [(4..4, " ")]);
+        assert_eq!(edits("[1,\r\n2]", "[1,\r\r\n2]"), [(3..5, "\r\r\n")]);
     }
 
     #[test]
@@ -2411,13 +3781,25 @@ mod tests {
     }
 
     #[test]
-    fn the_end_of_input_after_shutdown_without_exit_fails() {
-        let (mut client, _) = Client::start(&json!({}));
-        assert_eq!(client.request("shutdown", Value::Null), Value::Null);
-        let Client {
-            connection, server, ..
-        } = client;
-        assert_eq!(finish(connection, server), Ok(false));
+    fn the_end_of_input_without_exit_fails_with_or_without_shutdown() {
+        for shutdown in [false, true] {
+            let (mut client, _) = Client::start(&json!({}));
+            if shutdown {
+                assert_eq!(client.request("shutdown", Value::Null), Value::Null);
+            }
+            let Client {
+                connection, server, ..
+            } = client;
+            let (send, ended) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = send.send(finish(connection, server));
+            });
+            assert_eq!(
+                ended.recv_timeout(std::time::Duration::from_secs(5)),
+                Ok(Ok(false)),
+                "shutdown = {shutdown}"
+            );
+        }
     }
 
     #[test]
@@ -2675,9 +4057,15 @@ mod tests {
         let check = |text: &str| {
             let resolver =
                 super::resolver(&file, std::slice::from_ref(&workspace)).expect("settings");
-            let (_, errors) = crate::check_file(&file, text, resolver, &|path| {
-                observed.borrow_mut().push(path.to_owned());
-            })
+            let ((_, errors), _) = crate::check_file(
+                &file,
+                text,
+                resolver,
+                &|path| {
+                    observed.borrow_mut().push(path.to_owned());
+                },
+                |_, _| {},
+            )
             .expect("checked");
             assert!(!errors.is_empty(), "the outside schema is refused");
             assert!(
@@ -2723,6 +4111,7 @@ mod tests {
                 version: None,
                 revision: 1,
                 schemas: std::collections::BTreeSet::from([dir.join("s[1].json")]),
+                scans: super::Scans::default(),
             },
         );
         let requests = super::schema_watches(
@@ -2751,6 +4140,7 @@ mod tests {
                 version: None,
                 revision: 1,
                 schemas: schemas.clone(),
+                scans: super::Scans::default(),
             },
         );
         let change = Notification::new(
@@ -2763,8 +4153,11 @@ mod tests {
         let server = super::Client {
             roots: Vec::new(),
             utf8: false,
+            hover_markup: super::HoverMarkup::Plaintext,
             resolve: false,
+            max_problems: usize::MAX,
             versioned: false,
+            downloads: super::Downloads::default(),
         };
         let published = super::update(&change, &mut documents, &mut 1, &server, true);
         assert!(published.is_none());
@@ -3144,8 +4537,8 @@ mod tests {
             "textDocument/codeAction",
             json!({ "textDocument": { "uri": kept }, "range": range((0, 0), (0, 1)) }),
         );
-        let fix = actions[0].clone();
-        assert_eq!(fix["kind"], "quickfix");
+        let fix = actions[1].clone();
+        assert_eq!(fix["kind"], FIX_ALL);
         let resolved = client.request("codeAction/resolve", fix.clone());
         assert_eq!(
             resolved["edit"]["changes"][&kept],
@@ -3197,6 +4590,91 @@ mod tests {
     }
 
     #[test]
+    fn edits_never_split_a_crlf() {
+        let dir = folder("crlf-edits");
+        let (mut client, _) = Client::start(&json!({}));
+        let file = uri(&dir.join("a.json"));
+        let whole = range((0, 0), (9, 0));
+        // Each text, with what formatting and fixing all make of it.
+        for (text, formatted, fixed) in [
+            (
+                "{\r\"a\": 1, // c\r\n\"b\": 2\r}\r",
+                "{\r  \"a\": 1, // c\r  \"b\": 2\r}\r",
+                "{\r\"a\": 1, // c\r\"b\": 2\r}\r",
+            ),
+            (
+                "{\n\"a\": 1,\r\n\"b\": 2\n}\n",
+                "{\n  \"a\": 1,\n  \"b\": 2\n}\n",
+                "{\n\"a\": 1,\n\"b\": 2\n}\n",
+            ),
+        ] {
+            let published = client.open(&file, text);
+            let formatting = client.request(
+                "textDocument/formatting",
+                json!({ "textDocument": { "uri": file }, "options": {} }),
+            );
+            let actions = client.request(
+                "textDocument/codeAction",
+                json!({ "textDocument": { "uri": file }, "range": whole, "context": {} }),
+            );
+            let fix_all = actions
+                .as_array()
+                .and_then(|a| a.iter().find(|a| a["kind"] == FIX_ALL))
+                .expect("fix all");
+            let lines = Lines::new(text, false);
+            let ends: Vec<_> = (0..lines.starts.len())
+                .map(|n| {
+                    lines.position(lines.offset(Some(&json!({ "line": n, "character": u32::MAX }))))
+                })
+                .collect();
+            for value in [&published, &formatting, &actions] {
+                let mut stack = vec![value];
+                while let Some(value) = stack.pop() {
+                    if let Some(line) = value.get("line").and_then(Value::as_u64) {
+                        let end = &ends[usize::try_from(line).expect("line")];
+                        assert!(
+                            value["character"].as_u64() <= end["character"].as_u64(),
+                            "{text:?}: {value} past {end}"
+                        );
+                    }
+                    match value {
+                        Value::Array(items) => stack.extend(items),
+                        Value::Object(fields) => stack.extend(fields.values()),
+                        _ => {}
+                    }
+                }
+            }
+            // `parse_edits` reads a position past the end of its line as the end, as clients do.
+            assert_eq!(
+                apply_owned(text, &parse_edits(text, &formatting)),
+                formatted
+            );
+            let edits = &fix_all["edit"]["changes"][&file];
+            assert_eq!(apply_owned(text, &parse_edits(text, edits)), fixed);
+        }
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_change_with_several_full_texts_keeps_the_last() {
+        let dir = folder("several-changes");
+        let file = uri(&dir.join("a.json"));
+        let (client, _) = Client::start(&json!({}));
+        client.open(&file, "{}");
+        client.notify(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": file, "version": 2 },
+                "contentChanges": [{ "text": "{\"a\": 1, \"a\": 2}" }, { "text": "{\"a\": 1}" }],
+            }),
+        );
+        assert_eq!(client.diagnostics()["diagnostics"], json!([]));
+        client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn requests_take_and_give_utf8_positions_on_non_ascii_text() {
         let dir = folder("utf8-requests");
         std::fs::write(
@@ -3239,6 +4717,182 @@ mod tests {
             expected
         );
         client.stop();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn background_downloads_do_not_start_concurrently() {
+        use std::{cell::OnceCell, sync::mpsc, time::Duration};
+
+        let (queue, ended) = mpsc::channel();
+        let (started, observed) = mpsc::channel();
+        let (resume, gate) = mpsc::sync_channel(0);
+        let timeout = Duration::from_secs(5);
+        let worker = super::DownloadWorker::new(queue, move |url| {
+            started.send(url.to_owned()).expect("started");
+            gate.recv_timeout(timeout).expect("release");
+            if url == "first" {
+                Err("failed".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        let downloads = super::Downloads {
+            worker: OnceCell::from(worker.expect("worker started")),
+            ..super::Downloads::default()
+        };
+        let next = || observed.recv_timeout(timeout).expect("download started");
+        let release = || {
+            // The worker has signalled it is about to wait. A disconnected gate fails loudly.
+            resume.send(()).expect("release worker");
+        };
+
+        assert!(!downloads.selected("fresh".to_owned(), true).retry);
+        assert!(!downloads.selected("first".to_owned(), false).retry);
+        assert_eq!(next(), "first");
+        for i in 0..super::PENDING_DOWNLOADS {
+            downloads.start(&format!("queued-{i}"));
+        }
+        assert_eq!(observed.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        let client = super::Client {
+            downloads,
+            ..super::Client::from_params(&json!({}), false)
+        };
+        let overflow = ["overflow-a", "overflow-b"];
+        let mut documents = std::collections::HashMap::from(overflow.map(|url| {
+            let remote = client.downloads.selected(url.to_owned(), false);
+            assert!(remote.retry);
+            let document = super::Document {
+                text: "{}".to_owned(),
+                version: None,
+                revision: 1,
+                schemas: BTreeSet::new(),
+                scans: super::Scans {
+                    remote: Some(remote),
+                    ..super::Scans::default()
+                },
+            };
+            (format!("file:///{url}.json"), document)
+        }));
+        for i in 0..overflow.len() {
+            release();
+            assert_eq!(next(), format!("queued-{i}"));
+            let super::Event::Downloaded { url, result } =
+                ended.recv_timeout(timeout).expect("finished download")
+            else {
+                panic!("expected download result");
+            };
+            let replies: Vec<_> =
+                super::after_download(&url, result, &mut documents, &client).collect();
+            if i == 0 {
+                assert!(
+                    matches!(replies.as_slice(), [Message::Notification(note)] if note.method == "window/logMessage")
+                );
+            } else {
+                assert!(replies.is_empty());
+            }
+            let tried = client.downloads.tried.borrow();
+            assert_eq!(
+                overflow.iter().filter(|url| tried.contains(**url)).count(),
+                i + 1
+            );
+            for document in documents.values() {
+                let remote = document.scans.remote.as_ref().expect("waiting schema");
+                assert_eq!(remote.retry, !tried.contains(&remote.url));
+            }
+        }
+
+        for i in overflow.len()..super::PENDING_DOWNLOADS {
+            release();
+            assert_eq!(next(), format!("queued-{i}"));
+        }
+        let mut waiting = BTreeSet::from(overflow);
+        for _ in overflow {
+            release();
+            assert!(waiting.remove(next().as_str()));
+        }
+        client.downloads.start("abandoned on shutdown");
+        drop(client);
+        release();
+        assert_eq!(
+            observed.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn a_worker_can_start_after_a_startup_error_is_logged_once() {
+        let (queue, events) = std::sync::mpsc::channel();
+        let downloads = super::Downloads {
+            queue: Some(queue),
+            ..super::Downloads::default()
+        };
+        let url = "https://example.test/schema.json";
+        assert!(!downloads.start_with(url, |_| Err(std::io::Error::other("first failure"))));
+        assert!(
+            matches!(events.try_recv(), Ok(super::Event::Downloaded { url: failed, result: Err(error) })
+            if failed == url && error == "first failure")
+        );
+        assert!(!downloads.start_with(url, |_| Err(std::io::Error::other("second failure"))));
+        assert!(matches!(
+            events.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(downloads.start_with(url, |queue| super::DownloadWorker::new(queue, |_| Ok(()))));
+        assert!(
+            matches!(events.recv_timeout(std::time::Duration::from_secs(5)),
+            Ok(super::Event::Downloaded { url: fetched, result: Ok(()) }) if fetched == url)
+        );
+    }
+
+    #[test]
+    fn a_download_runs_once_a_session_and_reports_its_end() {
+        use std::{cell::OnceCell, sync::mpsc, time::Duration};
+
+        let (queue, ended) = mpsc::channel();
+        let worker = super::DownloadWorker::new(queue, |url| {
+            if url.ends_with("bad.json") {
+                Err("404".to_owned())
+            } else {
+                Ok(())
+            }
+        });
+        let downloads = super::Downloads {
+            worker: OnceCell::from(worker.expect("worker started")),
+            ..super::Downloads::default()
+        };
+        let next = || match ended.recv_timeout(Duration::from_secs(10)) {
+            Ok(super::Event::Downloaded { url, result }) => (url, result),
+            other => panic!("{other:?}"),
+        };
+        let good = "https://example.com/a.json";
+        let bad = "https://example.com/bad.json";
+        downloads.start(good);
+        assert_eq!(next(), (good.to_owned(), Ok(())));
+        downloads.start(good);
+        downloads.start(bad);
+        downloads.start(bad);
+        assert_eq!(next(), (bad.to_owned(), Err("404".to_owned())));
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err());
+    }
+
+    #[test]
+    fn a_queued_url_uses_the_current_allowlist() {
+        const URL: &str = "https://example.test/queued.json";
+        let dir = folder("download-permissions");
+        let config = dir.join("jsonvet.toml");
+        std::fs::write(&config, "remote-schemas = [\"https://example.test/\"]").expect("config");
+        ureq::unversioned::transport::set_handler(URL, 404, &[("content-length", "0")], b"");
+        let download = || super::download_schema(Some(&config), URL).expect_err("no schema");
+        let error = download();
+        assert!(error.contains("404"), "{error}");
+        std::fs::remove_file(&config).expect("revoke allowlist");
+        let error = download();
+        assert!(
+            error.contains("not under a remote-schemas prefix"),
+            "{error}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

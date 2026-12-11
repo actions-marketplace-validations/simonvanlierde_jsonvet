@@ -12,7 +12,7 @@ cargo-fuzz = true
 [dependencies]
 jsonvet = { path = "../crates/jsonvet" }
 jsonvet-cli = { path = "../crates/jsonvet-cli" }
-json5 = "=1.3.4"
+json5 = "=1.3.8"
 libfuzzer-sys = "0.4"
 serde = "1"
 serde_json = "1"
@@ -70,6 +70,20 @@ bench = false
 [[bin]]
 name = "config_file"
 path = "fuzz_targets/config_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema"
+path = "fuzz_targets/schema.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "prescan"
+path = "fuzz_targets/prescan.rs"
 test = false
 doc = false
 bench = false

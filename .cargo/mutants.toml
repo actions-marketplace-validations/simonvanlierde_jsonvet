@@ -12,6 +12,8 @@ timeout_multiplier = 2
 # Matched by column, not line, so they survive edits elsewhere in the file. Any other mutant
 # that survives fails the weekly run.
 exclude_re = [
+  # These harnesses run only in Kani. Their parser and Unicode helpers stay in scope.
+  "jsonvet/src/(parse|unicode)\\.rs:.* (in |replace )proofs::",
   # Speed only: whether a closed object's key table is kept, and which hash bits hashbrown's
   # tag gets.
   "parse.rs:.* replace (>|\\*) with .* in Keys<'a>::clear",
@@ -23,12 +25,21 @@ exclude_re = [
   "parse.rs:\\d+:38: replace \\* with (/|\\+) in Keys<'a>::first_or_insert",
   # Speed only: scanning the kept text again when no duplicate was dropped finds the same line
   # endings, since no other fix touches one.
-  "fixes.rs:\\d+:24: replace && with \\|\\| in try_fix_at",
+  "fixes.rs:\\d+:24: replace && with \\|\\| in try_fix$",
   # Speed only: which column-count branch runs.
   "report.rs:\\d+:26: replace - with \\+ in Report<'a>::location",
   # With `decode` off, the extra value goes to an event sink that is absent, or to a key path
   # that returns before it reads it.
   "parse.rs:\\d+:33: replace match guard decode with true in Parser<.*>::string$",
+  # The two lead bytes differ, so the two pair tests cannot both match.
+  "parse.rs:\\d+:57: replace \\| with \\^ in find_noncharacter$",
+  # These also check extra blocks, which the decoder still filters.
+  "parse.rs:\\d+:(43|71): replace & with \\| in find_noncharacter$",
+  "parse.rs:\\d+:13: replace && with \\|\\| in find_noncharacter$",
+  # These move the BF BE/BF BF match to the first BF of the encoded character. That BF follows
+  # a non-BF byte, so the decoder still checks the character and drops any extra matches.
+  "parse.rs:\\d+:62: replace == with != in find_noncharacter$",
+  "parse.rs:\\d+:71: replace & with \\^ in find_noncharacter$",
   # OR of bits that never overlap.
   "parse.rs:.* replace \\| with \\^ in push_wtf8",
   "parse.rs:\\d+:(11|23|36|46): replace \\| with \\^ in string_stops$",
@@ -65,6 +76,10 @@ exclude_re = [
   # Speed only: a newline followed by a space misses the fast path and falls back to
   # skip_trivia, which decides every byte the same way.
   "parse.rs:.* replace != with == in Parser<.*>::trivia",
+  # Both lookaheads stay on the current whitespace byte, so they fall back to skip_trivia.
+  "parse.rs:\\d+:(31|45): replace \\+ with \\* in Parser<.*>::trivia$",
+  # The successful grammar step required by advanced consumes a byte before the next error.
+  "parse/continuation.rs:\\d+:53: replace > with >= in append$",
   # Speed only: `std::path::absolute` finds the working directory itself, once per path.
   "settings.rs:.* replace match guard .* with false in absolute",
   # Speed only: a chunk that ends after every file still prints the same.
@@ -89,11 +104,11 @@ exclude_re = [
   # The formatter, `jsonvet fmt`. Memory and speed only: the room given in advance to the output
   # string and the vectors, and the tree of a JSON Lines record, which is cleared before the next
   # (the records are pieces of the same text either way).
-  "format.rs:\\d+:(36|49): replace (\\+ with (\\*|-)|/ with (%|\\*)) in format$",
+  "format.rs:\\d+:(36|49): replace (\\+ with (\\*|-)|/ with (%|\\*)) in format_inner$",
   "format.rs:.* in Parser<'a>::reserve$",
   "format.rs:.* replace Parser<'a>::reset with \\(\\)",
   # The white space a JSON Lines record is trimmed of is skipped by the lexer anyway.
-  "format.rs:\\d+:70: replace \\|\\| with && in format$",
+  "format.rs:\\d+:70: replace \\|\\| with && in format_inner$",
   # Only JSON5 text has a U+2028 or U+2029 outside a string or comment that passes the check,
   # so the other dialects never reach that arm.
   "format.rs:\\d+:44: replace match guard dialect == Dialect::Json5 with true in Lexer<'_>::next$",
@@ -125,13 +140,16 @@ exclude_re = [
   # way it moved; and the indent character is one byte, so dividing by its length changes nothing.
   "format.rs:\\d+:64: replace > with >= in Writer<'_>::comment$",
   "format.rs:\\d+:34: replace \\* with / in Writer<'_>::comment$",
-  # The index of the document's first event is kept but never read.
-  "schema/fold.rs:60:19: replace \\+= with \\*= in Fold<'e>::event$",
+  # Speed only: sorting a one-member object or an array, or reordering an object already in
+  # order, gives the same members; an empty head list prints nothing.
+  "format.rs:\\d+:26: replace \\|\\| with && in Tree<'a>::sort_keys$",
+  "format.rs:\\d+:52: replace < with (<=|==) in Tree<'a>::sort_keys$",
+  "format.rs:\\d+:25: replace > with >= in Tree<'a>::sort_keys$",
   # Speed only: the hash only sorts the items into buckets, which `equal` then compares, and
   # items that are equal hash alike however it is made.
   "schema/nodes.rs:.* in hash$",
   "schema/nodes.rs:.* replace hash with \\(\\)$",
-  "schema/nodes.rs:407:.* in <impl Array<'a, Own> for Elems<'a>>::is_unique$",
+  "schema/nodes.rs:\\d+:24: replace <= with > in <impl Array<'a, Own> for Elems<'a>>::is_unique$",
   # Only a temporary name taken already, by the same process id and counter, counts the tries.
   # Any other error gives up after eight tries instead of one, with the same message.
   "write.rs:\\d+:(64|73|86): .* in temp_beside$",
@@ -155,4 +173,29 @@ exclude_re = [
   # A member or its comma never starts at a line's end, the line break itself, so the search
   # finds the same suppressed line.
   "fixes.rs:\\d+:55: replace < with <= in duplicate_groups$",
+  # The fuzz target `prescan` asserts prescan_misses is false on every input, so on correct code
+  # a mutant that keeps it false changes nothing a test can see: returning false outright, or
+  # returning false for every dialect but JSON Lines.
+  "(schema/select|jsonvet-cli/src/lib)\\.rs:\\d+:\\d+: replace prescan_misses -> bool with false$",
+  "schema/select\\.rs:\\d+:\\d+: replace == with != in prescan_misses$",
+  # The comment's opening byte is already rejected as inside the comment.
+  "editor\\.rs:\\d+:19: replace < with <= in editor_cursor$",
+  # Before a comment, continuing lexing finds the same next code token as next_code.
+  "editor\\.rs:\\d+:19: replace < with == in editor_cursor$",
+  # At the closing quote the delimiter search is empty, so either guard rejects it.
+  "editor\\.rs:\\d+:23: replace - with / in ambiguous_quote$",
+  # Including the closing quote cannot add a hit to the delimiter search.
+  "editor\\.rs:\\d+:31: replace - with / in ambiguous_quote$",
+  # The next outer key replaces any nested key before an outer value can use it.
+  "schema/assistance\\.rs:\\d+:32: replace match guard depth == 1 with true in scalar_siblings$",
+  # An existing key that is not a candidate cannot suppress a completion.
+  "schema/assistance\\.rs:\\d+:9: replace PropertyNames<'a>::contains -> bool with true$",
+  # The final candidate list already requires both the prefix and schema membership.
+  "lsp/assistance\\.rs:\\d+:36: replace && with \\|\\| in request$",
+  # Vec and Sink are the only outputs, and flushing either is a no-op.
+  "lsp/assistance\\.rs:.* replace <impl io::Write for Limited<W>>::flush -> io::Result<\\(\\)> with Ok\\(\\(\\)\\)$",
+  # Any item whose filter starts with a prefix this large exceeds the serialized item limit.
+  "lsp/assistance\\.rs:\\d+:21: replace > with (==|>=) in completions$",
+  # A non-string enum literal never begins with a quote and cannot match a quoted prefix.
+  "lsp/assistance\\.rs:\\d+:21: replace match guard source\\.starts_with.* with false in completions$",
 ]

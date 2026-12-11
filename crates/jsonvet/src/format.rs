@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use crate::parse::check_ending;
+use crate::tokens::{Kind, Lexer, Tok};
 use crate::{Config, Dialect, Problem, Report, Rule};
 
 /// How one level of nesting is indented.
@@ -33,6 +34,10 @@ pub enum Indent {
 /// Public for jsonvet-cli only and outside the semver contract: it can change in any release.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "each is one true-or-false key of the `[format]` table"
+)]
 pub struct FormatOptions {
     /// One level of indentation. Two spaces by default.
     pub indent: Indent,
@@ -47,6 +52,9 @@ pub struct FormatOptions {
     /// An array of numbers only, with no comment or blank line in it, that does not fit on one
     /// line gets as many numbers on each line as fit. Off by default: each number on its own line.
     pub fill_numbers: bool,
+    /// Each object's keys in code point order, at every depth. A comment above a key or after it
+    /// on its line moves with it; the comments before the first key stay first. Off by default.
+    pub sort_keys: bool,
 }
 
 impl Default for FormatOptions {
@@ -57,6 +65,7 @@ impl Default for FormatOptions {
             normalize_json5: false,
             bracket_spacing: true,
             fill_numbers: false,
+            sort_keys: false,
         }
     }
 }
@@ -139,6 +148,34 @@ pub fn format<'a>(
     config: &Config,
     options: &FormatOptions,
 ) -> Result<String, FormatError<'a>> {
+    format_inner(text, config, options, false)
+}
+
+/// Format a named file and preserve whether its first line declares JSONC.
+#[doc(hidden)]
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the report the caller prints, and it is returned once per file"
+)]
+pub fn format_file<'a>(
+    path: &std::path::Path,
+    text: &'a str,
+    config: &Config,
+    options: &FormatOptions,
+) -> Result<String, FormatError<'a>> {
+    format_inner(text, config, options, crate::dialect::is_json_path(path))
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "the error is the report the caller prints, and it is returned once per file"
+)]
+fn format_inner<'a>(
+    text: &'a str,
+    config: &Config,
+    options: &FormatOptions,
+    preserve_modeline: bool,
+) -> Result<String, FormatError<'a>> {
     if text.len() > MAX_TEXT {
         return Err(FormatError::InputTooLarge);
     }
@@ -165,7 +202,7 @@ pub fn format<'a>(
     };
     let limit = (text.len() as u64 * 16).max(64 << 20);
     // A writer that only counts, or one that keeps `capacity` bytes of output before it spills.
-    let writer = |counting: bool, capacity: usize, pad: bool| {
+    let writer = |counting: bool, capacity: usize, pad: bool, keep_blank: bool| {
         let mut w = Writer {
             out: String::with_capacity(capacity),
             total: 0,
@@ -180,35 +217,45 @@ pub fn format<'a>(
         w.put(bom);
         // A byte order mark takes no column.
         w.col = 0;
+        if keep_blank {
+            w.newline();
+        }
         w
     };
     if dialect == Dialect::JsonLines {
         // Each record is worked out and written on its own, so the output is built as it goes.
         let capacity = (text.len() + text.len() / 4).min(usize::try_from(limit).unwrap_or(0));
-        let mut w = writer(false, capacity, false);
-        let mut parser = Parser::new(body, Dialect::Json, false, eol);
+        let mut w = writer(false, capacity, false, false);
+        let mut parser = Parser::new(body, Dialect::Json, false, eol, options.sort_keys);
         for line in body.split('\n') {
             let line = line.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
             if line.is_empty() {
                 continue;
             }
             parser.reset(line);
-            if let Some(value) = parser.document().value {
+            let doc = parser.document().ok_or(FormatError::SuppressionTargets)?;
+            if let Some(value) = doc.value {
                 w.flat_value(&parser.t, value);
                 w.newline();
             }
         }
         return w.finish();
     }
-    let mut parser = Parser::new(body, dialect, norm, eol);
-    parser.pad = options.bracket_spacing;
-    parser.reserve();
-    let doc = parser.document();
+    let mut parser = Parser::new(body, dialect, norm, eol, options.sort_keys);
+    let doc = parser
+        .formatted_document(options.bracket_spacing, bom.len(), &hidden)
+        .ok_or(FormatError::SuppressionTargets)?;
+    // Dropping the leading blank line could turn an ordinary comment into a dialect directive.
+    let keep_blank = preserve_modeline
+        && doc.leading.first().is_some_and(|&comment| {
+            crate::dialect::has_jsonc_modeline(parser.t.comment(comment))
+                && !crate::dialect::has_jsonc_modeline(text)
+        });
     // Freed before the output is built, so the two do not add up at the peak.
     parser.open = Vec::new();
     // The first pass only measures, so the output is built once, at its size, and never when it
     // would be huge.
-    let mut counted = writer(true, 0, options.bracket_spacing);
+    let mut counted = writer(true, 0, options.bracket_spacing, keep_blank);
     counted.document(&parser.t, &doc);
     if counted.total > limit {
         return counted.finish();
@@ -217,6 +264,7 @@ pub fn format<'a>(
         false,
         usize::try_from(counted.total).unwrap_or(0),
         options.bracket_spacing,
+        keep_blank,
     );
     w.document(&parser.t, &doc);
     let out = w.finish()?;
@@ -227,9 +275,9 @@ pub fn format<'a>(
         .chain(&doc.leading)
         .chain(&doc.trailing)
         .any(|&c| crate::suppress::has_target(parser.t.comment(c)))
-        && suppressed(text, dialect, &problems, &hidden) != {
-            let (problems, _, hidden) = check_ending(&out, config);
-            suppressed(&out, dialect, &problems, &hidden)
+        && suppressed(text, dialect, &hidden) != {
+            let (_, _, hidden) = check_ending(&out, config);
+            suppressed(&out, dialect, &hidden)
         }
     {
         return Err(FormatError::SuppressionTargets);
@@ -237,15 +285,13 @@ pub fn format<'a>(
     Ok(out)
 }
 
-/// Each problem in `text` that a suppression could hide, as its token's ordinal, its rule and,
-/// when one hides it, the ordinal of that suppression. Token ordinals survive white space changes
-/// and JSON5 normalization. Commas can be added or removed by normalization, so they have no
-/// identity here.
-fn suppressed<'a>(
+/// Each hidden problem's token ordinal, rule and suppression ordinal. Token ordinals survive
+/// white space changes and JSON5 normalization. Normalization can add or remove commas, so they
+/// have no identity here.
+fn suppressed(
     text: &str,
     dialect: Dialect,
-    problems: &'a [Problem],
-    hidden: &'a [(usize, Problem)],
+    hidden: &[(usize, Problem)],
 ) -> Vec<(usize, &'static str, Option<usize>)> {
     let mut lexer = Lexer {
         text,
@@ -267,15 +313,13 @@ fn suppressed<'a>(
         }
     }
     let token = |p: &Problem| tokens.partition_point(|&start| start <= p.offset());
-    let mut list: Vec<_> = problems
+    let mut list: Vec<_> = hidden
         .iter()
-        .filter(|p| crate::suppress::hideable(p.rule()))
-        .map(|p| (token(p), p.rule().id(), None))
-        .chain(hidden.iter().map(|(comment, p)| {
+        .map(|(comment, p)| {
             // Each comment that hides a problem names a rule it can hide, so it is listed.
             let by = suppressions.binary_search(comment).ok();
             (token(p), p.rule().id(), by)
-        }))
+        })
         .collect();
     list.sort_unstable();
     list
@@ -320,18 +364,18 @@ mod tests {
     #[test]
     fn equal_counts_with_other_hidden_tokens_differ() {
         let list = |text| {
-            let (problems, _, hidden) = check_ending(text, &numbers());
-            suppressed(text, Dialect::Json5, &problems, &hidden)
+            let (_, _, hidden) = check_ending(text, &numbers());
+            suppressed(text, Dialect::Json5, &hidden)
         };
         // Each token's number counts the tokens up to it, from 1 at the `[`.
         let number = "invalid-number";
         assert_eq!(
             list("[\n// jsonvet-ignore invalid-number\n1e999,\n2e999\n]"),
-            [(2, number, Some(0)), (3, number, None)]
+            [(2, number, Some(0))]
         );
         assert_eq!(
             list("[\n1e999,\n// jsonvet-ignore invalid-number\n2e999\n]"),
-            [(2, number, None), (3, number, Some(0))]
+            [(3, number, Some(0))]
         );
     }
 }
@@ -350,134 +394,6 @@ fn column(text: &str, at: usize) -> usize {
 
 fn narrow(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-// ---- tokens ----
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Open,
-    Close,
-    Comma,
-    Colon,
-    Atom,
-    Line,
-    Block,
-}
-
-#[derive(Clone, Copy)]
-struct Tok {
-    kind: Kind,
-    start: u32,
-    end: u32,
-    /// Line breaks in the white space before the token.
-    nl: u32,
-}
-
-/// Splits valid text into tokens, one at a time. Strings, numbers, literals and bare keys are
-/// all atoms. On text that is not valid it still ends, with tokens the parser ignores.
-struct Lexer<'a> {
-    text: &'a str,
-    at: usize,
-    dialect: Dialect,
-}
-
-impl Lexer<'_> {
-    fn next(&mut self) -> Option<Tok> {
-        let (text, dialect) = (self.text, self.dialect);
-        let bytes = text.as_bytes();
-        let mut i = self.at;
-        let mut nl = 0;
-        loop {
-            let c = text.get(i..)?.chars().next()?;
-            let start = i;
-            let kind = match c {
-                '\r' if bytes.get(i + 1) == Some(&b'\n') => {
-                    i += 2;
-                    nl += 1;
-                    continue;
-                }
-                '\n' | '\r' => {
-                    i += 1;
-                    nl += 1;
-                    continue;
-                }
-                '\u{2028}' | '\u{2029}' if dialect == Dialect::Json5 => {
-                    i += c.len_utf8();
-                    nl += 1;
-                    continue;
-                }
-                c if c.is_whitespace() || c == '\u{feff}' => {
-                    i += c.len_utf8();
-                    continue;
-                }
-                '{' | '[' => {
-                    i += 1;
-                    Kind::Open
-                }
-                '}' | ']' => {
-                    i += 1;
-                    Kind::Close
-                }
-                ',' => {
-                    i += 1;
-                    Kind::Comma
-                }
-                ':' => {
-                    i += 1;
-                    Kind::Colon
-                }
-                '/' if bytes.get(i + 1) == Some(&b'/') => {
-                    let line_end = |c: char| match c {
-                        '\n' => true,
-                        '\r' => dialect != Dialect::Jwcc,
-                        '\u{2028}' | '\u{2029}' => dialect == Dialect::Json5,
-                        _ => false,
-                    };
-                    i = text[i..].find(line_end).map_or(text.len(), |at| i + at);
-                    Kind::Line
-                }
-                '/' if bytes.get(i + 1) == Some(&b'*') => {
-                    i = text[i + 2..]
-                        .find("*/")
-                        .map_or(text.len(), |at| i + 2 + at + 2);
-                    Kind::Block
-                }
-                '"' | '\'' => {
-                    let mut chars = text[i + 1..].char_indices();
-                    i = text.len();
-                    while let Some((at, ch)) = chars.next() {
-                        if ch == '\\' {
-                            chars.next();
-                        } else if ch == c {
-                            i = start + 1 + at + 1;
-                            break;
-                        }
-                    }
-                    Kind::Atom
-                }
-                _ => {
-                    i += c.len_utf8();
-                    let stop =
-                        |c: char| c.is_whitespace() || c == '\u{feff}' || ",:[]{}\"'/".contains(c);
-                    i = text[i..].find(stop).map_or(text.len(), |at| i + at);
-                    Kind::Atom
-                }
-            };
-            self.at = i;
-            let end = if kind == Kind::Line {
-                start + text[start..i].trim_end().len()
-            } else {
-                i
-            };
-            return Some(Tok {
-                kind,
-                start: narrow(start),
-                end: narrow(end),
-                nl,
-            });
-        }
-    }
 }
 
 // ---- tree ----
@@ -538,6 +454,7 @@ struct List {
 struct Container {
     object: bool,
     trailing_comma: bool,
+    protects_suppression: bool,
     /// The width on one line, or `NONE` if a comment inside forces lines.
     flat: u32,
     /// Comments on the line of the opening bracket, after it.
@@ -602,6 +519,10 @@ struct Tree<'a> {
     /// The comments of the members that have any, by index into `members`, in that order.
     extras: Vec<(u32, MemberComments)>,
     containers: Vec<Container>,
+    /// The comments before the first key of each sorted object that has any, by index into
+    /// `containers`, in that order. They belong to no key, so they stay at the top. Kept apart
+    /// from `Container` so a file that is not sorted takes no room for them.
+    heads: Vec<(u32, List)>,
 }
 
 impl<'a> Tree<'a> {
@@ -636,6 +557,82 @@ impl<'a> Tree<'a> {
             .unwrap_or_default()
     }
 
+    /// Put each object's members in key order, a stable sort so duplicate keys keep theirs. A
+    /// member's comments go with it, but the comments on the lines before the first key move to the
+    /// object's `heads` so they stay first.
+    fn sort_keys(&mut self) -> bool {
+        let mut order: Vec<usize> = Vec::new();
+        let mut place: Vec<u32> = Vec::new();
+        let mut moved: Vec<Member> = Vec::new();
+        for index in 0..self.containers.len() {
+            let c = &self.containers[index];
+            let (start, len) = (c.members.start as usize, c.members.len as usize);
+            if !c.object || len < 2 {
+                continue;
+            }
+            let members = &self.members[start..start + len];
+            order.clear();
+            order.extend(0..len);
+            let keys: Vec<SortKey<'_>> = members
+                .iter()
+                .map(|m| key_order(m.key().map_or("", |key| self.atom(key))))
+                .collect();
+            // A stable sort, so duplicate keys keep their order.
+            order.sort_by(|&a, &b| keys[a].order(&keys[b]));
+            if order.windows(2).all(|pair| pair[0] < pair[1]) {
+                continue;
+            }
+            if c.protects_suppression {
+                // After a reorder, a token or comment ordinal can name a different item.
+                return false;
+            }
+            moved.clear();
+            moved.extend(order.iter().map(|&i| members[i]));
+            self.members[start..start + len].copy_from_slice(&moved);
+            place.clear();
+            place.resize(len, 0);
+            for (new, &old) in order.iter().enumerate() {
+                place[old] = narrow(start + new);
+            }
+            let first = narrow(start);
+            let lo = self.extras.partition_point(|(j, _)| *j < first);
+            let hi = self
+                .extras
+                .partition_point(|(j, _)| *j < narrow(start + len));
+            let mut head = List::default();
+            let comments = &self.comments;
+            for (j, extra) in &mut self.extras[lo..hi] {
+                if *j == first {
+                    // The comments that end on the key's own line stay with the key.
+                    let all = extra.leading;
+                    let own = narrow(
+                        comments
+                            .get(all.start as usize..(all.start + all.len) as usize)
+                            .unwrap_or_default()
+                            .iter()
+                            .rev()
+                            .take_while(|c| !c.has(NL_AFTER))
+                            .count(),
+                    );
+                    head = List {
+                        start: all.start,
+                        len: all.len - own,
+                    };
+                    extra.leading = List {
+                        start: all.start + head.len,
+                        len: own,
+                    };
+                }
+                *j = place[(*j - first) as usize];
+            }
+            self.extras[lo..hi].sort_unstable_by_key(|(j, _)| *j);
+            if head.len > 0 {
+                self.heads.push((narrow(index), head));
+            }
+        }
+        true
+    }
+
     fn clear(&mut self, text: &'a str) {
         self.text = text;
         self.owned.clear();
@@ -643,6 +640,7 @@ impl<'a> Tree<'a> {
         self.members.clear();
         self.extras.clear();
         self.containers.clear();
+        self.heads.clear();
     }
 }
 
@@ -674,13 +672,17 @@ struct Parser<'a> {
     eol: &'static str,
     /// Whether an object on one line has a space inside its braces.
     pad: bool,
+    /// Whether [`Parser::document`] sorts each object's keys.
+    sort: bool,
+    /// Source offsets of suppressions and the problems they hide, in order.
+    suppression_offsets: Vec<u32>,
     t: Tree<'a>,
     /// The members of every open container, innermost last, so one vector serves them all.
     open: Vec<Member>,
 }
 
 impl<'a> Parser<'a> {
-    fn new(text: &'a str, dialect: Dialect, norm: bool, eol: &'static str) -> Self {
+    fn new(text: &'a str, dialect: Dialect, norm: bool, eol: &'static str, sort: bool) -> Self {
         let mut lexer = Lexer {
             text,
             at: 0,
@@ -694,6 +696,8 @@ impl<'a> Parser<'a> {
             norm,
             eol,
             pad: false,
+            sort,
+            suppression_offsets: Vec::new(),
             t: Tree {
                 text,
                 ..Tree::default()
@@ -779,17 +783,39 @@ impl<'a> Parser<'a> {
         List { start, len }
     }
 
-    fn document(&mut self) -> Document {
+    fn formatted_document(
+        &mut self,
+        pad: bool,
+        bom: usize,
+        hidden: &[(usize, Problem)],
+    ) -> Option<Document> {
+        self.pad = pad;
+        if self.sort {
+            self.suppression_offsets = hidden
+                .iter()
+                .flat_map(|(comment, problem)| [*comment, problem.offset()])
+                .map(|offset| narrow(offset - bom))
+                .collect();
+            self.suppression_offsets.sort_unstable();
+        }
+        self.reserve();
+        self.document()
+    }
+
+    fn document(&mut self) -> Option<Document> {
         let leading = self.comments();
         let value_blank = self.cur.is_some_and(|t| t.nl >= 2);
         let value = matches!(self.kind(), Some(Kind::Open | Kind::Atom)).then(|| self.value().0);
         let trailing = self.comments();
-        Document {
+        if self.sort && !self.t.sort_keys() {
+            return None;
+        }
+        Some(Document {
             leading,
             value_blank,
             value,
             trailing,
-        }
+        })
     }
 
     /// A value, and its width on one line, or `None` if a comment inside forces lines.
@@ -953,9 +979,8 @@ impl<'a> Parser<'a> {
 
     fn container(&mut self) -> usize {
         let text = self.t.text;
-        let object = self
-            .cur
-            .is_some_and(|t| text.as_bytes().get(t.start as usize) == Some(&b'{'));
+        let opened = self.cur.map_or(NONE, |tok| tok.start);
+        let object = text.as_bytes().get(opened as usize) == Some(&b'{');
         self.advance();
         let first = self.comments();
         let (open_trailing, mut pending) = self.split_trailing(first);
@@ -1012,9 +1037,16 @@ impl<'a> Parser<'a> {
         } else {
             narrow(width).min(NONE - 1)
         };
+        let protects_suppression = object
+            && !self.suppression_offsets.is_empty()
+            && self
+                .suppression_offsets
+                .get(self.suppression_offsets.partition_point(|&at| at < opened))
+                .is_some_and(|&at| at < self.cur.map_or(NONE, |tok| tok.start));
         self.t.containers.push(Container {
             object,
             trailing_comma,
+            protects_suppression,
             flat,
             open_trailing,
             tail,
@@ -1072,6 +1104,80 @@ fn key_text(text: &str) -> Cow<'_, str> {
     } else {
         double_quoted(text)
     }
+}
+
+/// A key as `sort-keys` orders it, by code point as Python's `sorted` does.
+enum SortKey<'a> {
+    /// The text between the quotes of a key with no escape: UTF-8 orders as its code points do.
+    Plain(&'a str),
+    /// The code points of a key with an escape.
+    Decoded(Vec<u32>),
+}
+
+impl SortKey<'_> {
+    /// Code point order.
+    fn order(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Plain(a), Self::Plain(b)) => a.cmp(b),
+            (Self::Plain(a), Self::Decoded(b)) => a.chars().map(u32::from).cmp(b.iter().copied()),
+            (Self::Decoded(a), Self::Plain(b)) => a.iter().copied().cmp(b.chars().map(u32::from)),
+            (Self::Decoded(a), Self::Decoded(b)) => a.cmp(b),
+        }
+    }
+}
+
+/// A key's sort order: quotes dropped, escapes read, a surrogate pair joined and a lone
+/// surrogate kept as itself. Only a key with an escape allocates. The key is valid, so a
+/// malformed escape cannot occur.
+fn key_order(key: &str) -> SortKey<'_> {
+    let inner = key
+        .strip_prefix(['"', '\''])
+        .and_then(|rest| rest.strip_suffix(['"', '\'']))
+        .unwrap_or(key);
+    if !inner.contains('\\') {
+        return SortKey::Plain(inner);
+    }
+    let mut out = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    let hex = |chars: &mut std::str::Chars<'_>, n| {
+        chars
+            .by_ref()
+            .take(n)
+            .fold(0, |v, d| v * 16 + d.to_digit(16).unwrap_or(0))
+    };
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(u32::from(c));
+            continue;
+        }
+        let unit = match chars.next() {
+            Some('b') => 0x8,
+            Some('f') => 0xC,
+            Some('n') => 0xA,
+            Some('r') => 0xD,
+            Some('t') => 0x9,
+            Some('v') => 0xB,
+            Some('0') => 0,
+            Some('x') => hex(&mut chars, 2),
+            Some('u') => hex(&mut chars, 4),
+            // A JSON5 line continuation stands for nothing.
+            Some('\r') => {
+                if chars.as_str().starts_with('\n') {
+                    chars.next();
+                }
+                continue;
+            }
+            Some('\n' | '\u{2028}' | '\u{2029}') | None => continue,
+            Some(other) => u32::from(other),
+        };
+        match out.last_mut() {
+            Some(high) if (0xD800..0xDC00).contains(high) && (0xDC00..0xE000).contains(&unit) => {
+                *high = 0x10000 + ((*high - 0xD800) << 10) + (unit - 0xDC00);
+            }
+            _ => out.push(unit),
+        }
+    }
+    SortKey::Decoded(out)
 }
 
 // ---- layout ----
@@ -1288,7 +1394,7 @@ impl Writer<'_> {
         {
             self.flat(t, c);
         } else {
-            self.broken(t, c, depth);
+            self.broken(t, index, depth);
         }
     }
 
@@ -1325,7 +1431,8 @@ impl Writer<'_> {
         self.put_char(if c.object { '}' } else { ']' });
     }
 
-    fn broken(&mut self, t: &Tree<'_>, c: &Container, depth: usize) {
+    fn broken(&mut self, t: &Tree<'_>, index: usize, depth: usize) {
+        let c = &t.containers[index];
         let inner = depth + 1;
         let members = t.members_of(c);
         let comma_last = match self.trailing {
@@ -1346,27 +1453,23 @@ impl Writer<'_> {
             .iter()
             .peekable();
         let mut first = true;
+        let head = t
+            .heads
+            .binary_search_by_key(&narrow(index), |&(i, _)| i)
+            .map_or(List::default(), |at| t.heads[at].1);
+        let mut new_line = self.leading(t, t.list(head), inner, &mut first, true);
         for (i, m) in members.iter().enumerate() {
             let at = c.members.start + narrow(i);
             let extra = extras.next_if(|(j, _)| *j == at).map(|(_, e)| *e);
-            let mut new_line = true;
             if let Some(extra) = extra {
-                for &l in t.list(extra.leading) {
-                    if new_line {
-                        self.line(inner, l.has(BLANK) && !first);
-                    } else {
-                        self.put(" ");
-                    }
-                    self.comment(t, l);
-                    (first, new_line) = (false, l.has(NL_AFTER));
-                }
+                new_line = self.leading(t, t.list(extra.leading), inner, &mut first, new_line);
             }
             if new_line {
                 self.line(inner, m.blank_before() && !first);
             } else {
                 self.put(" ");
             }
-            first = false;
+            (first, new_line) = (false, true);
             let comma = i + 1 < members.len() || comma_last;
             let before_comma = extra.map_or(&[][..], |e| t.list(e.before_comma));
             let mut suffix = usize::from(comma);
@@ -1406,6 +1509,28 @@ impl Writer<'_> {
         }
         self.line(depth, false);
         self.put_char(if c.object { '}' } else { ']' });
+    }
+
+    /// Comments before a member, the first on a new line if `new_line`. Gives whether the member
+    /// goes on a new line after them.
+    fn leading(
+        &mut self,
+        t: &Tree<'_>,
+        comments: &[Comment],
+        depth: usize,
+        first: &mut bool,
+        mut new_line: bool,
+    ) -> bool {
+        for &l in comments {
+            if new_line {
+                self.line(depth, l.has(BLANK) && !*first);
+            } else {
+                self.put(" ");
+            }
+            self.comment(t, l);
+            (*first, new_line) = (false, l.has(NL_AFTER));
+        }
+        new_line
     }
 
     /// Whether `c` is an array to fill: numbers only, and no comment or blank line between them.

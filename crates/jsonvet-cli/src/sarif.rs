@@ -3,12 +3,13 @@
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use jsonvet::{Location, Severity};
 
 use crate::output::{level, string};
 use crate::rules;
+use crate::settings::lexical;
 
 /// A file that could not be read gets its own rule, so it shows as an alert. GitHub code scanning
 /// lists tool notifications only on its tool status page, where a failing file is easy to miss.
@@ -138,6 +139,21 @@ fn physical(file: &OsStr, at: Location, end: Option<Location>) -> String {
 /// outside a URI's unreserved set are percent-encoded, so a space or `#` in a name stays part
 /// of the path.
 fn uri(file: &OsStr) -> (String, bool) {
+    // A name that climbs out of the working directory is no `%SRCROOT%` path: code scanning
+    // drops it. Name it by its absolute path, as for a file given with one.
+    // `lexical` keeps a leading `.`, so `./../x.json` folds to itself.
+    let outside = lexical(Path::new(file))
+        .components()
+        .find(|part| *part != Component::CurDir)
+        == Some(Component::ParentDir);
+    let file = std::env::current_dir()
+        .ok()
+        .filter(|_| outside)
+        .map_or_else(
+            || file.to_owned(),
+            |cwd| lexical(&cwd.join(file)).into_os_string(),
+        );
+    let file = file.as_os_str();
     let absolute = Path::new(file).is_absolute();
     // The name's own bytes, so a name that is not UTF-8 still points at its file.
     let path = file.as_encoded_bytes();
@@ -172,6 +188,19 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::uri;
+
+    #[test]
+    fn a_name_outside_the_working_directory_gets_an_absolute_uri() {
+        for name in ["../x.json", "./../x.json"] {
+            let (uri, relative) = uri(OsStr::new(name));
+            assert!(!relative, "{name}");
+            assert!(
+                uri.starts_with("file:///") && uri.ends_with("/x.json"),
+                "{uri}"
+            );
+            assert!(!uri.contains(".."), "{uri}");
+        }
+    }
 
     #[test]
     fn relative_paths_stay_relative_and_odd_bytes_are_encoded() {

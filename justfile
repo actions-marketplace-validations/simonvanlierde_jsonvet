@@ -15,14 +15,29 @@ setup:
     git submodule update --init
     prek install
 
-# ci.yml `lint`.
+# cargo deny runs first, so a failure in a later check cannot hide a new RustSec advisory on
+# the weekly run. prek runs the repo's Python (the hook placeholder and scripts/) and the workflows
+# through the ruff and zizmor hooks in .pre-commit-config.yaml, so its revs are the only ruff and
+# zizmor pins, and citesync, so the citation files cannot drift in a commit made without the
+# hooks. Only these: the other hooks guard commits or repeat the cargo steps. check-versions.py:
+# the crates and the placeholder's wheel pin name one release. Zenodo reads CITATION.cff on each
+# release and refuses a file the schema rejects; the schema allows a licence list, but Zenodo
+# takes one id (3.4.0 and 3.5.0 failed with a list). matrix-check: the conformance page is
+# rendered from conformance/results/, and the parser runs stay local. `run.py --check`: a parser
+# or image bump must come with a matrix re-run, so the results say what ran.
+# zizmor runs twice at most: its online audits (CI sets GH_TOKEN) fail on a GitHub 5xx now and
+# then, and a real finding fails both runs.
+[doc("ci.yml `lint`, which runs this recipe.")]
 lint:
+    cargo deny check --hide-inclusion-graph advisories bans licenses sources
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
     RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
-    cargo deny check --hide-inclusion-graph advisories bans licenses sources
-    prek run ruff-check ruff-format zizmor --all-files --show-diff-on-failure
+    prek run ruff-check ruff-format citesync --all-files --show-diff-on-failure
+    prek run zizmor --all-files || prek run zizmor --all-files
     uv run scripts/check-versions.py
+    uvx cffconvert@2.0.0 --validate -i CITATION.cff
+    uvx cffconvert@2.0.0 -f zenodo -i CITATION.cff | jq -e '.license.id | type == "string"'
     just matrix-check
     uv run conformance/run.py --check
 
@@ -31,20 +46,20 @@ test:
     cargo nextest run --workspace --locked
     cargo test --workspace --doc --locked
 
-# ci.yml `scaling`: code paths that could turn quadratic stay linear, by instruction counts
-# (needs valgrind, so Linux).
+# Counts instructions on an input of size n and 10n, so a quadratic path fails.
+[doc("ci.yml `scaling`: code paths that could turn quadratic stay linear (needs valgrind, so Linux).")]
 scaling:
     cargo build --release --manifest-path fuzz/Cargo.toml --bin diff_json5
     JSONVET_DIFF_JSON5={{ absolute_path(env("CARGO_TARGET_DIR", "fuzz/target")) }}/release/diff_json5 \
         cargo test --release --locked -p jsonvet-cli --test scaling -- --ignored
 
-# ci.yml `bench`: instruction counts for `check` and `--schema` (needs valgrind and gungraun-runner,
-# so Linux). ARGS go to gungraun, such as --save-baseline=base or --baseline=base.
+# ARGS go to gungraun, such as --save-baseline=base or --baseline=base.
+[doc("ci.yml `bench`: instruction counts for `check` and `--schema` (needs valgrind and gungraun-runner, so Linux).")]
 counts *ARGS:
     cargo bench --locked -p jsonvet --bench check -- {{ ARGS }}
     cargo bench --locked -p jsonvet-cli --bench schema -- {{ ARGS }}
 
-# ci.yml `differential`: jsonvet against check-json5 1.4.1 on generated files (CI samples 5,000).
+# ci.yml `scaling`, after the scaling test: jsonvet against check-json5 1.4.1 on generated files (CI samples 5,000).
 differential CASES="5000" SEED="7":
     cargo build --release --locked -p jsonvet-cli
     uv run scripts/differential.py --cases {{ CASES }} --seed {{ SEED }} --jsonvet {{ target }}/release/jsonvet
@@ -58,7 +73,7 @@ msrv:
 
 # Package the VS Code extension as editors/vscode/jsonvet-<version>.vsix. Nothing is published.
 vsix:
-    cd editors/vscode && cp ../../LICENSE-MIT ../../LICENSE-APACHE . && pnpm install --frozen-lockfile && pnpm run build && pnpm dlx @vscode/vsce@4.1.0 package --no-dependencies --skip-license
+    cd editors/vscode && rm -rf bin && cp ../../LICENSE-MIT ../../LICENSE-APACHE . && pnpm install --frozen-lockfile && pnpm run build && pnpm exec vsce package --no-dependencies --skip-license --allow-unused-files-pattern
 
 # Re-run the conformance matrix (needs docker), then render docs/conformance.md.
 matrix:
@@ -70,25 +85,25 @@ matrix:
 matrix-lock:
     uv run conformance/run.py --lock
 
-# ci.yml `lint`: the rendered page is up to date. Fails on uncommitted edits to those files.
+# `just lint`: the rendered page is up to date. Fails on uncommitted edits to those files.
 matrix-check:
     uv run conformance/report.py
     git diff --exit-code docs/conformance.md docs/conformance.json README.md
 
-# Fuzz one target for 20 minutes, as fuzz.yml does: check, diff_serde_json, diff_json5, parse, fix, format, config or config_file.
+# Fuzz one target for 20 minutes, as fuzz.yml does: check, diff_serde_json, diff_json5, parse, fix, format, config, config_file, schema or prescan.
 fuzz TARGET:
     cd fuzz && cargo +nightly fuzz run -O {{ TARGET }} -- -max_total_time=1200 -print_final_stats=1
 
-# Mutation testing over the crates in one go, which takes over an hour on one CI runner;
 # mutants.yml splits it into 64 shards. The 8 GiB cap, as in mutants.yml, makes a mutant that
 # allocates without end fail its test instead of taking the machine's memory. macOS refuses the
 # cap, so the run goes on without it there.
+[doc("Mutation testing over the crates in one go (over an hour; mutants.yml shards it).")]
 mutants:
-    ulimit -v 8388608 2>/dev/null || echo "no memory cap on this system"; cargo mutants --workspace --no-shuffle
+    ulimit -v 8388608 2>/dev/null || echo "no memory cap on this system"; cargo mutants --workspace --no-shuffle --profile mutants
 
 # CI cannot move a tag past workflow changes (CONTRIBUTING.md), so this runs by hand. A draft
 # or pre-release stops it.
-# Once the release is published: point `v3`, which `uses: ...@v3` follows, at the newest vX.Y.Z.
+[doc("Point the major tag (vX) at the newest published vX.Y.Z (CI cannot move it).")]
 major:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -107,8 +122,8 @@ bench *ARGS:
     cargo build --release --locked -p jsonvet-cli
     uv run scripts/bench.py --jsonvet {{ target }}/release/jsonvet {{ ARGS }}
 
-# Write bench.py's files and 13 large inputs, one per scanner path plus three real-world files
-# (doc-pretty.json is 88.5 MB), into DIR, for the profiling recipes below.
+# One input per scanner path plus three real-world files (doc-pretty.json is 88.5 MB).
+[doc("Write bench.py's files and 16 large inputs into DIR, for the profiling recipes.")]
 profile-files DIR=(target / "profile-files"):
     uv run scripts/bench.py --files {{ DIR }}
 
@@ -117,25 +132,25 @@ profile-files DIR=(target / "profile-files"):
 profiling-build:
     RUSTFLAGS="-C force-frame-pointers=yes" cargo build --locked --profile profiling -p jsonvet-cli
 
-# Where `jsonvet FILES` spends its time, recorded by samply at 10 kHz into target/profile.json.gz,
-# with its symbols beside it, so `samply load` opens it on any machine once both files are copied
-# there. Linux needs perf_event_paranoid at 1 or lower.
+# Samples at 10 kHz and writes the symbols beside the profile, so `samply load` opens it once both
+# files are copied to another machine. Linux needs perf_event_paranoid at 1 or lower.
+[doc("Record where `jsonvet FILES` spends its time with samply, into target/profile.json.gz.")]
 profile +FILES: profiling-build
     @command -v samply >/dev/null || { echo "needs samply: https://github.com/mstange/samply" >&2; exit 1; }
     samply record --save-only --unstable-presymbolicate --rate 10000 -o {{ target }}/profile.json.gz \
         {{ target }}/profiling/jsonvet {{ FILES }}
 
-# Hardware counters for `jsonvet FILES` on one CPU (`core`), mean of 10 runs: instructions per
-# cycle, branch misses and cache misses. Linux perf only, so not in CI, where `just counts` gates.
+# Mean of 10 runs on one CPU (`core`). Not in CI, where `just counts` gates.
+[doc("Hardware counters for `jsonvet FILES` on one CPU: IPC, branch and cache misses (Linux perf).")]
 counters +FILES: profiling-build
     @command -v perf >/dev/null || { echo "needs Linux perf (linux-tools)" >&2; exit 1; }
     taskset -c {{ core }} perf stat -r 10 -e '{instructions,cycles}' -e '{branches,branch-misses}' \
         -e '{cache-references,cache-misses}' {{ target }}/profiling/jsonvet {{ FILES }}
 
-# Instructions on the 13 large `just profile-files` cases in DIR, REF (a commit, branch or tag)
-# against this working tree, each the mean of 3 runs on one CPU (`core`), as a Markdown table. REF
-# is built in a temporary worktree into target/compare-ref. Linux perf only; on a hybrid CPU pick a
-# P-core, such as `just core=2 compare main`.
+# REF (a commit, branch or tag) is built in a temporary worktree into target/compare-ref. Each
+# count is the mean of 3 runs on one CPU (`core`); on a hybrid CPU pick a P-core, such as
+# `just core=2 compare main`.
+[doc("Instructions on the 14 large cases, REF against this tree, as a Markdown table (Linux perf).")]
 compare REF DIR=(target / "profile-files"): profiling-build
     #!/usr/bin/env bash
     set -euo pipefail
@@ -154,8 +169,8 @@ compare REF DIR=(target / "profile-files"): profiling-build
     ref="{{ absolute_path(target) }}/compare-ref/profiling/jsonvet"
     this="{{ absolute_path(target) }}/profiling/jsonvet"
     cd "{{ DIR }}"
-    for case in doc-pretty.json doc-min.json rows.json strings.json strings-ascii.json numbers.json \
-        deep.json doc.jsonc doc.json5 rows.jsonl canada-x*.json citm_catalog-x*.json twitter-x*.json; do
+    for case in doc-pretty.json doc-min.json rows.json strings.json strings-ascii.json strings-accent.json \
+        numbers.json deep.json doc.jsonc doc.json5 rows.jsonl canada-x*.json citm_catalog-x*.json twitter-x*.json; do
         [ -f "$case" ] || { echo "no $case in {{ DIR }}: run just profile-files" >&2; exit 1; }
         before=$(count "$ref" "$case")
         after=$(count "$this" "$case")
@@ -163,16 +178,15 @@ compare REF DIR=(target / "profile-files"): profiling-build
             'BEGIN { printf "| %s | %.0f | %.0f | %+.1f%% |\n", c, b / 1e6, a / 1e6, (a - b) / b * 100 }'
     done
 
-# How the 1,000 small files from `just profile-files` scale over more CPUs: one hyperfine run per
-# CPU list in CPUS, pinned with taskset. `s[0-9]` leaves out strings.json and strings-ascii.json,
-# two of the large cases.
+# One hyperfine run per CPU list in CPUS, pinned with taskset. `s[0-9]` leaves out strings.json and
+# strings-ascii.json, two of the large cases.
+[doc("How the 1,000 small files from `just profile-files` scale over more CPUs, with hyperfine.")]
 threads DIR=(target / "profile-files") CPUS="0,0-1,0-3,0-7": profiling-build
     hyperfine --shell=bash --warmup 3 -L cpus {{ CPUS }} 'taskset -c {cpus} {{ target }}/profiling/jsonvet {{ DIR }}/s[0-9]*.json'
 
-# Build the playground as pages.yml does, then serve it at http://127.0.0.1:8000/jsonvet/. Needs the
-# wasm32 target and wasm-bindgen-cli at the version in Cargo.lock; the deploy also runs wasm-opt.
-# Runs the page's tests and smoke test, then builds the site (the playground with the docs pages)
-# into site/ and serves it at /jsonvet/, as pages.yml does.
+# Needs the wasm32 target and wasm-bindgen-cli at the version in Cargo.lock; the deploy also runs
+# wasm-opt. Runs the page's tests and smoke test first, and builds into site/.
+[doc("Build the playground and docs site as pages.yml does, then serve it at http://127.0.0.1:8000/jsonvet/.")]
 playground PORT="8000":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -190,9 +204,4 @@ playground PORT="8000":
         {{ target }}/wasm32-unknown-unknown/wasm/jsonvet_wasm.wasm
     node playground/smoke.mjs
     pnpm --dir scripts/docs-site run build
-    # The pages' links are absolute under /jsonvet/, as on Pages.
-    root=$(mktemp -d)
-    trap 'rm -r "$root"' EXIT
-    ln -s "$PWD/site" "$root/jsonvet"
-    echo "http://127.0.0.1:{{ PORT }}/jsonvet/"
-    python3 -m http.server {{ PORT }} --bind 127.0.0.1 --directory "$root"
+    node playground/serve.mjs {{ PORT }}

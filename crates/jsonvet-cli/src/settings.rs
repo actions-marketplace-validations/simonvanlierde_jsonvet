@@ -13,6 +13,7 @@ use toml::Table;
 use toml::de::{DeTable, DeValue};
 
 use crate::args::ConfigSource;
+use crate::catalog::RemotePrefix;
 use crate::glob::{self, Glob, Target};
 use crate::messages;
 use crate::output::printable;
@@ -21,7 +22,7 @@ use crate::output::printable;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DialectPattern {
     pub(crate) files: Option<Glob>,
-    /// `None` means `auto`: the default for the file's extension.
+    /// `None` means `auto`: choose from the file name and modeline.
     pub(crate) dialect: Option<Dialect>,
     /// The absolute directory of the config file the pattern comes from, normalized, which
     /// `files` is relative to. `None` for the command line, whose patterns match the path as
@@ -106,10 +107,13 @@ pub(crate) fn parse_severity(name: &str) -> Result<Severity, String> {
     }
 }
 
-/// A rule id from the command line or a settings file. File and schema errors cannot be
+/// A rule id from the command line or a settings file. Syntax, file and schema errors cannot be
 /// turned down, so they get their own message rather than "unknown rule".
 pub(crate) fn parse_rule(id: &str) -> Result<Rule, String> {
-    if matches!(id, crate::sarif::SCHEMA | crate::sarif::UNREADABLE) {
+    if matches!(
+        id,
+        "syntax" | crate::sarif::SCHEMA | crate::sarif::UNREADABLE
+    ) {
         return Err(messages::fill("error.fixed-rule", &[("id", &id)]));
     }
     id.parse().map_err(|_: jsonvet::UnknownRule| {
@@ -128,6 +132,8 @@ pub(crate) fn parse_rule(id: &str) -> Result<Rule, String> {
 /// Dialect patterns, rule severities and excluded paths, merged from every source in order.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Settings {
+    /// The config file, if any, underneath the command line settings.
+    pub(crate) source: Option<PathBuf>,
     pub(crate) dialects: Vec<DialectPattern>,
     /// In the order they apply: a config file's `rules`, then its `per-file-rules`, then the
     /// command line's.
@@ -143,6 +149,10 @@ pub(crate) struct Settings {
     /// Whether these come from the user's own config file, which sits below `.editorconfig` for
     /// layout, rather than from the project's or one named with `--config`.
     pub(crate) user: bool,
+    /// The URL prefixes a document's `$schema` may be downloaded from, as
+    /// [`crate::catalog::remote_prefix`] gives them: only in the user's own config file or one
+    /// named with `--config`, never in a project's (ADR 0023).
+    pub(crate) remote_schemas: Vec<RemotePrefix>,
 }
 
 /// The `[format]` table: what `jsonvet fmt` is told to do, where a key is set.
@@ -153,6 +163,7 @@ pub(crate) struct FormatSettings {
     pub(crate) normalize_json5: Option<bool>,
     pub(crate) bracket_spacing: Option<bool>,
     pub(crate) fill_numbers: Option<bool>,
+    pub(crate) sort_keys: Option<bool>,
 }
 
 impl FormatSettings {
@@ -163,6 +174,7 @@ impl FormatSettings {
             normalize_json5: later.normalize_json5.or(self.normalize_json5),
             bracket_spacing: later.bracket_spacing.or(self.bracket_spacing),
             fill_numbers: later.fill_numbers.or(self.fill_numbers),
+            sort_keys: later.sort_keys.or(self.sort_keys),
         }
     }
 }
@@ -234,17 +246,22 @@ impl Settings {
     }
 
     /// The checking config for one file: the last matching dialect pattern wins.
-    pub(crate) fn config_for(&self, path: &str) -> Config {
-        let auto = || Dialect::for_path(Path::new(path)).unwrap_or(Dialect::Json5);
+    pub(crate) fn config_for(&self, path: &str, text: &str) -> Config {
+        self.config(path, self.dialect_for(path, text).0)
+    }
+
+    pub(crate) fn dialect_for(&self, path: &str, text: &str) -> (Dialect, Option<&DialectPattern>) {
+        let auto = || Dialect::for_path_and_text(Path::new(path), text).unwrap_or(Dialect::Json5);
         let mut located = Located::new(path);
-        let dialect = self
+        let pattern = self
             .dialects
             .iter()
             .rev()
-            .find(|rule| located.matches(rule.files.as_ref(), rule.base.as_deref()))
-            .and_then(|rule| rule.dialect)
-            .unwrap_or_else(auto);
-        self.config(path, dialect)
+            .find(|rule| located.matches(rule.files.as_ref(), rule.base.as_deref()));
+        (
+            pattern.and_then(|rule| rule.dialect).unwrap_or_else(auto),
+            pattern,
+        )
     }
 
     /// The checking config for the file at `path` in `dialect`: the severity of each rule is the
@@ -415,6 +432,22 @@ impl Resolver {
         project(start, self.last(start))
     }
 
+    /// A file name relative to the checkout, or the working directory without Git.
+    pub(crate) fn checkout_path(&self, path: &Path, on_disk: bool) -> Option<PathBuf> {
+        let root = self.repo.as_deref().unwrap_or(&self.cwd);
+        let path = self.cwd.join(path);
+        // The parent of a symlink target can be different from the parent written in the path.
+        // Resolve only the parent directory, so a missing file still gets a location.
+        if on_disk
+            && path.components().any(|part| part == Component::ParentDir)
+            && let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+            && let (Ok(parent), Ok(root)) = (parent.canonicalize(), root.canonicalize())
+        {
+            return parent.strip_prefix(root).ok().map(|path| path.join(name));
+        }
+        lexical(&path).strip_prefix(root).ok().map(Path::to_owned)
+    }
+
     /// Where the search from the folder `start` stops if it meets no `.git` first.
     fn last<'s>(&'s self, start: &'s Path) -> Option<&'s Path> {
         if self
@@ -501,6 +534,16 @@ impl Resolver {
             }
         }
         dirs
+    }
+
+    /// The URL prefixes a document's `$schema` may be downloaded from, for the whole run: from
+    /// the file `--config` names, or else from the user's own config file, even where a project
+    /// config file applies. `--no-config` allows none.
+    pub(crate) fn remote_schemas(&mut self) -> Result<Vec<RemotePrefix>, String> {
+        Ok(match &self.fixed {
+            Some(fixed) => fixed.remote_schemas.clone(),
+            None => self.user()?.remote_schemas.clone(),
+        })
     }
 
     /// The settings of the user's own `jsonvet.toml`, as ruff has, with the command line's on
@@ -707,7 +750,9 @@ pub(crate) fn load(path: &Path, root: Option<&Path>) -> Result<Settings, String>
     // A symlink can lead to any file on the machine, such as a secret that a pull request links
     // to, so an error in one names the place only, never a key or value from it.
     let linked = fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
-    load_str(path, &text, linked, root)
+    let mut settings = load_str(path, &text, linked, root)?;
+    settings.source = Some(path.to_owned());
+    Ok(settings)
 }
 
 /// [`load`] on text already read from `path`, which `linked` says is a symlink.
@@ -802,6 +847,7 @@ pub(crate) fn load_str(
                 }
             }
             ("format", DeValue::Table(table)) => settings.format = format_table(table.iter(), &at)?,
+            ("remote-schemas", v) => settings.remote_schemas = remote_prefixes(v, here, root, &at)?,
             (
                 key @ ("exclude" | "schemas" | "rules" | "per-file-rules" | "per-file-format"
                 | "dialects" | "format"),
@@ -821,7 +867,7 @@ pub(crate) fn load_str(
 }
 
 /// The keys a config file may hold.
-pub(crate) const KEYS: [&str; 7] = [
+pub(crate) const KEYS: [&str; 8] = [
     "rules",
     "per-file-rules",
     "per-file-format",
@@ -829,7 +875,38 @@ pub(crate) const KEYS: [&str; 7] = [
     "exclude",
     "schemas",
     "format",
+    "remote-schemas",
 ];
+
+/// The `remote-schemas` array at offset `here`, as [`crate::catalog::remote_prefix`] gives each
+/// URL. A project's config file may not hold one: a cloned project must not make jsonvet contact
+/// a host of its choosing.
+fn remote_prefixes(
+    urls: &DeValue<'_>,
+    here: usize,
+    root: Option<&Path>,
+    at: &dyn Fn(usize, &dyn std::fmt::Display) -> String,
+) -> Result<Vec<RemotePrefix>, String> {
+    if root.is_some() {
+        return Err(at(here, &messages::text("config.remote-schemas-project")));
+    }
+    let DeValue::Array(urls) = urls else {
+        return Err(at(here, &messages::text("config.remote-schemas-type")));
+    };
+    urls.iter()
+        .map(|url| {
+            let start = url.span().start;
+            let text = (url.get_ref().as_str())
+                .ok_or_else(|| at(start, &messages::text("config.remote-schemas-type")))?;
+            crate::catalog::remote_prefix(text).ok_or_else(|| {
+                at(
+                    start,
+                    &messages::fill("config.remote-schemas-url", &[("url", &text)]),
+                )
+            })
+        })
+        .collect()
+}
 
 /// A severity for each rule id, from the `rules` table or a `per-file-rules` entry, which
 /// `table` names in errors.
@@ -955,6 +1032,8 @@ fn format_table<'t>(
             ("bracket-spacing", _) => return Err(wrong("config.format-bracket-spacing")),
             ("fill-numbers", DeValue::Boolean(on)) => format.fill_numbers = Some(*on),
             ("fill-numbers", _) => return Err(wrong("config.format-fill-numbers")),
+            ("sort-keys", DeValue::Boolean(on)) => format.sort_keys = Some(*on),
+            ("sort-keys", _) => return Err(wrong("config.format-sort-keys")),
             ("indent", _) => return Err(wrong("config.format-indent")),
             ("width", _) => return Err(wrong("config.format-width")),
             ("normalize-json5", _) => return Err(wrong("config.format-normalize")),
@@ -967,6 +1046,7 @@ fn format_table<'t>(
                         "normalize-json5",
                         "bracket-spacing",
                         "fill-numbers",
+                        "sort-keys",
                     ],
                 );
                 return Err(at(

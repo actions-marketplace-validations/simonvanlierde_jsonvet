@@ -4,23 +4,223 @@ All notable changes to this project are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Bump the minor
-version for a new option or output, the patch version for a fix.
+version for a new option or output, the patch version for a fix, and the major version for a
+breaking public contract.
 
 ## [Unreleased]
 
-### Changed
+### Upgrade notes
 
-- **Breaking, JSON report:** `--format json` names the layout's version `schema_version`, not
-  `version`, as the other command line tools do. This makes the next release 4.0.0. To upgrade,
-  read `schema_version` where a script read `version`;
-  [docs/json-output.schema.json](docs/json-output.schema.json) is updated.
+- **Breaking, diagnostic counts.** jsonvet can now report up to 100 syntax errors per file instead
+  of one. Text and machine reports can contain more diagnostics, but the first syntax diagnostic,
+  verdict, and exit status stay the same ([syntax](docs/usage.md#syntax)).
 
 ### Added
+
+- `jsonvet --inspect FILE` shows whether jsonvet discovers or excludes a file, and which
+  dialect and schema it would use. It makes no writes or network requests
+  ([Inspect a file](docs/usage.md#inspect-a-file)).
+- Color follows `CLICOLOR_FORCE` (on unless it is `0`), `CLICOLOR=0` and `TERM=dumb` (off). The
+  order is `--color`, `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE`, then `CLICOLOR=0` and
+  `TERM=dumb` ([Output](docs/usage.md#output)).
+- `remote-schemas` in your own config file lists HTTPS URL prefixes a file's `$schema` may be
+  downloaded from, for the CLI and the language server. A project's config file cannot set it,
+  external `$ref`s stay unsupported, and the language server downloads in the background
+  ([Remote schemas](docs/usage.md#remote-schemas), ADR 0023, #374).
+- `jsonvet lsp` completes property names and enum values from local schemas as you type. Hover
+  over a property name to see its title and description. Both work offline
+  ([Editors](docs/editors.md)).
+- `jsonvet fmt` sorts object keys with `sort-keys = true` in `[format]` or a `per-file-format`
+  entry. Keys at every depth sort by code point. A comment above a key or at the end of its line
+  moves with it, and the comments before the first key and after the last stay where they are.
+  `--fix` and range formatting do not sort ([sort-keys](docs/format.md#sort-keys)).
+
+### Changed
+
+- `--list-rules` and `--explain` with a `--format` other than `text` now exit 2. They read the
+  flags after them, so a bad value or an unknown flag, such as `--list-rules -q`, exits 2 too.
+  A repeated `--explain` uses the last one. With both flags, the rules are listed, unless
+  `--explain` names an unknown rule.
+- The `unused-suppression` explanation in `--list-rules`, `--explain` and SARIF now lists the
+  names it reports in a shorter order: a name that hides nothing, is no rule or repeats a rule,
+  then a rule that is always an error or a rule about the whole file.
+- A folder walk drops the files jsonvet does not check by their name, before it looks up ignore
+  rules and settings for them: on a folder of 2,000 other files and 20 JSON files, a run takes a
+  fifth of the instructions. `--schema-catalog` matches a file against the SchemaStore patterns
+  in a third of the instructions.
+- In the language server, quick fixes come with their edits, and only the action that fixes
+  everything is resolved on demand. Code actions on the same text reuse the first one's scan, so
+  a second request on a large file costs about a quarter less, or almost nothing when the editor
+  resolves fixing everything on demand.
+- I-JSON strings with text past ASCII check faster: the check looks ahead for a raw
+  noncharacter instead of stopping at every such byte. CJK text is 55% faster, strings.json 8 to
+  9% and twitter.json 11%; other dialects are unchanged.
+- A run over many small files is 2.4% faster: the results of the files checked in parallel are put
+  in order in place, without a sort.
+
+### Removed
+
+- The Python bindings, which were built from source only and never published. To check text
+  from Python, pass it on [standard input](docs/usage.md#standard-input) to
+  `jsonvet --format json --dialect json --no-config -` and read its [JSON output](docs/usage.md#json).
+
+### Fixed
+
+- Key sorting leaves a file unchanged if it could move a suppression away from the problem
+  it hides or make it hide a different one ([sort-keys](docs/format.md#sort-keys)).
+- `jsonvet fmt` and the language server now read `.editorconfig` sections whose glob holds a
+  path, such as `[src/**.json]` or `[docs/*.json]`. They were skipped, so their settings did not
+  apply. `indent_size = tab` with `indent_style = space` takes `tab_width`
+  ([Formatting](docs/format.md)).
+- `jsonvet fmt` piped into a reader that closes early, such as `| head`, no longer fails with
+  "cannot write output: broken pipe" and exit code 2. It returns the verdict so far, as `check`
+  does.
+- `--schema-catalog` reads SchemaStore's `fileMatch` patterns as SchemaStore writes them. `*` and
+  `?` no longer match `/`, so `**/manifests/?/*/*.yaml` no longer picks a schema for a file
+  deeper than the pattern. `{a,b}` alternates, and `**` inside a name, as in `bucket/**.json`,
+  means `*`. Patterns without `/` still match the file name at any depth, and the first matching
+  entry still wins ([SchemaStore catalog](docs/usage.md#schemastore-catalog)).
+
+## [4.1.1] - 2026-12-01
+
+### Fixed
+
+- The VS Code extension names a `jsonvet` older than 3.4.0, which has no language server, and
+  says how to upgrade it, instead of restarting it five times with a connection error. This
+  happens with the package that has no jsonvet of its own, or with `jsonvet.path`
+  ([VS Code](docs/editors.md#vs-code)).
+- The VS Code Marketplace serves each platform the extension package with its own jsonvet. For
+  4.1.0 it served only the package that runs jsonvet from `PATH`, so the extension said jsonvet
+  was not found unless it was installed. The Marketplace no longer gets that package; Open VSX
+  and the GitHub release still do.
+
+## [4.1.0] - 2026-11-30
+
+### Added
+
+- `--format jsonl` writes JSON Lines: a record for each problem, in the same shape as a
+  `--format json` diagnostic, a record for each file once it is reported, and a last summary
+  record with the counts and the exit code. Records are flushed after each file, so a run that
+  is stopped keeps what it reported, and an error that ends the run is a summary record too
+  ([JSON Lines](docs/usage.md#json-lines), #290).
+- `--require-schema-files` reports a `$schema` that names a local file that does not exist as a
+  schema error at the `$schema` value, so a typo fails the run. By default it is still a note
+  ([JSON Schema limits](docs/usage.md#json-schema-limits)).
+- The VS Code extension is published to the VS Code Marketplace and Open VSX with each release,
+  as `simonvanlierde.jsonvet`, and has an icon. On Windows, macOS and Linux (x64 and arm64, Alpine
+  included) it comes with its own jsonvet, so it works without installing anything; the
+  `jsonvet.path` setting still wins. When `jsonvet` is not found, the language client
+  still reports that it couldn't create a connection, and the extension then says that jsonvet was
+  not found, how to install it, and offers to open the `jsonvet.path` setting.
+
+### Changed
+
+- With `--schema-catalog`, a matched schema that cannot be used no longer stops the run with exit 2:
+  that file gets a note and is checked without a schema, and other files carry on. A catalog that
+  cannot be loaded still exits 2, and so does a catalog schema that takes the run past 1,000
+  patterns. A cached schema less than a week old that loaded before but fails this run's limits is
+  not downloaded again, and the note says why its cached copy cannot be used instead of giving a
+  download error. A schema that never loads, such as one with an external `$ref`, is not cached,
+  so it is still downloaded on every run.
+- A file whose `\u` escapes spell no letter of `$schema`, such as text with every accent
+  escaped, is no longer read twice to look for one: 22% faster than 4.0 on 48 MB of such text.
+- Cached SchemaStore schemas have new file names that stay the same across Rust versions, so
+  `--schema-catalog` downloads each one once more after the upgrade, and the first run after it
+  needs the network. The old cache files are left behind; delete them to free the space.
+- `--error syntax`, `--warn syntax`, `--ignore syntax`, and `syntax = "error"`, `"warn"` or
+  `"off"` in a settings file now exit 2 like the other always-an-error rules, instead of being
+  accepted and ignored. Remove such a setting: it never had an effect.
+- `--format gitlab` refuses standard input without `--stdin-filename` with exit 2, as it refuses
+  other paths outside the checkout, instead of reporting a file called `-`. Pass
+  `--stdin-filename` with the file's path in the checkout.
+
+### Fixed
+
+- The notes in `--format json` and SARIF no longer start with the stderr label `note:` or
+  `warning:`.
+- An unusable SchemaStore schema with several unresolvable `$ref`s names the same one on every run.
+- `--fix --unsafe-fixes` no longer drops a duplicate key whose removal moves a suppression comment
+  onto another line, which a second run then changed again.
+- The help for the exit status names a failed write of the output, and says that `fmt -` on a
+  syntax error writes nothing to standard output, while `--fix -` copies the input there.
+- Language server formatting and fix-all edits no longer start or end between the CR and LF
+  of a line ending. Editors moved such a position to the line end, so an edit could delete
+  the line break, which turned the next line into part of a comment, or do nothing.
+- Two uses of the Action in one job no longer share a download folder, so the second installs
+  its own wheel, not the first one's.
+- With `sarif` set, a bad `args` input or `jsonvet.toml` (exit 2) now points at those, not at
+  the jsonvet version.
+- A glob in the `files` input skips files git ignores, such as `node_modules`, as jsonvet does for
+  a folder. A file named in full is still checked.
+- `--format sarif` names a file outside the working directory by its absolute `file://` URI
+  instead of a `../` path under `%SRCROOT%`.
+- `--fix` and `jsonvet fmt` keep the file's owner and group when run as root over another user's
+  file, and its group when run by another member of that group.
+- A JSON5 `$schema` key with an escaped letter that stands for itself, such as `"$schem\a"`,
+  picks its schema, as `"$schema"` does.
+- A `$schema` path that starts with a quote and then reads like a URL, such as `'https:x.json`, is
+  used as a path. Before, the file was checked without its schema and without a note.
+- The playground keeps your text and its dialect when you try a sample, refuses a dropped file
+  that is not valid UTF-8, waits for a pause before checking large text again, and names the first
+  problem on narrow screens.
+- Docs search for install, SARIF and GitLab lands on their instructions, and the hook quick start
+  and the code-scanning example run as shown.
+
+### Security
+
+- The Action decides from the `version` it asked pip for, not the wheel's file name, whether to
+  skip the attestation check. Before, a package index could serve a wheel named
+  `jsonvet-3.0.9-*.whl` for `version: latest` or `@v3`, and it was installed unchecked. Only a
+  `version` that no release from 3.1.0 on matches, such as `3.0.0` or `3.0.*`, skips the check.
+- The Action accepts only an attestation made by `release.yml` for a `v*` tag, not for a branch.
+
+## [4.0.0] - 2026-11-28
+
+Update scripts that read `--format json` to check `schema_version == 2`. See the
+[JSON migration example](docs/usage.md#json) for scripts that read both layouts.
+Replace the `check-json5` package, command and hook ID with `jsonvet`. Replace
+`--strict GLOB` with `--dialect json:GLOB` and `--strict '!GLOB'` with
+`--dialect auto:GLOB`. See [the migration guide](docs/usage.md#coming-from-check-json5).
+
+### Changed
+
+- **Breaking, JSON report.** `--format json` reports layout version 2 as `schema_version`
+  ([JSON schema](docs/json-output.schema.json)).
+
+### Removed
+
+- **Breaking.** The `check-json5` command, hook ID and `--strict` option are gone.
+  New releases go to PyPI as `jsonvet` ([migration](docs/usage.md#coming-from-check-json5)).
+
+### Added
+
+- JSON Schema diagnostics in `--format json` can include a normalized JSONPath to the value
+  ([JSON output](docs/usage.md#json)).
 
 - With `--format json`, a usage error or a `--schema` that cannot be read or used prints a JSON
   document with `errors` instead of a message on standard error. The exit status stays 2
   ([JSON](docs/usage.md#json)).
+- A first-line JSONC modeline in a `.json` file selects JSONC when dialect detection is automatic
+  ([dialects](docs/usage.md#dialects)).
+- Use `--format gitlab` to write a GitLab Code Quality report
+  ([example](docs/usage.md#gitlab-code-quality)).
+- Set `jsonvet.maxProblems` in VS Code to limit diagnostics sent per file. Quick fixes remain
+  available for findings above the limit ([editor guide](docs/editors.md)).
+- Build the separate [Python bindings](https://github.com/simonvanlierde/jsonvet/blob/v4.0.0/crates/jsonvet-python/README.md) from source to check
+  strings in Python with the Rust parser.
+- The docs show [where JSON parsers disagree](docs/parser-disagreements.md) and
+  [how to run jsonvet in Trunk](docs/usage.md#trunk-code-quality).
 - `--help` ends with three example commands.
+
+### Fixed
+
+- JSON usage errors respect option values and file names that look like `--format` options.
+- VS Code reads the built-in JSON validation setting at window scope and applies settings
+  changes made while the language server starts.
+- The playground, docs search, and conformance matrix work better on small screens and
+  restore keyboard focus when leaving a dialog or matrix detail.
+- With `--fix` on standard input, configuration errors leave standard output for fixed text.
+  A failure after diagnostics start no longer appends a second JSON document on standard error.
 
 ## [3.5.1] - 2026-11-16
 
@@ -866,7 +1066,10 @@ hook's output, or imports `pre_commit_hooks.check_json5`, needs a change (see Ch
 
 - Renamed from `pre-commit-check-json5` to `check-json5`.
 
-[Unreleased]: https://github.com/simonvanlierde/jsonvet/compare/v3.5.1...HEAD
+[Unreleased]: https://github.com/simonvanlierde/jsonvet/compare/v4.1.1...HEAD
+[4.1.1]: https://github.com/simonvanlierde/jsonvet/compare/v4.1.0...v4.1.1
+[4.1.0]: https://github.com/simonvanlierde/jsonvet/compare/v4.0.0...v4.1.0
+[4.0.0]: https://github.com/simonvanlierde/jsonvet/compare/v3.5.1...v4.0.0
 [3.5.1]: https://github.com/simonvanlierde/jsonvet/compare/v3.5.0...v3.5.1
 [3.5.0]: https://github.com/simonvanlierde/jsonvet/compare/v3.4.0...v3.5.0
 [3.4.0]: https://github.com/simonvanlierde/jsonvet/compare/v3.3.1...v3.4.0

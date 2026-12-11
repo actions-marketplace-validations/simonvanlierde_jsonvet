@@ -5,7 +5,7 @@ import { posix, resolve } from "node:path";
 import { after, test } from "node:test";
 import { decode } from "../../playground/share.mjs";
 import { policy, scriptHashes } from "./csp-hash.mjs";
-import { anchorsOf, NAV, pageOf, REPO, ROOT, slugger, sources } from "./lib.mjs";
+import { anchorsOf, NAV, pageOf, QUICK_START, REPO, ROOT, ruleIds, SITE, slugger, sources } from "./lib.mjs";
 import { shown } from "./matrix.mjs";
 
 // The site as deployed, built into a folder of its own (DOCS_OUT), so a test never touches ../../site.
@@ -136,7 +136,7 @@ test("ids are unique on each page", () => {
   }
 });
 
-// What the policy is for: a page may carry inline script only if its hash is in the policy, and
+// What the policy is for: a page may include inline script only if its hash is in the policy, and
 // nothing may come from another origin.
 const SOURCE = /^(?:'self'|'none'|'unsafe-inline'|'wasm-unsafe-eval'|data:|'sha256-[A-Za-z0-9+/]+=*')$/;
 const policyOf = (text) => text.match(/<meta http-equiv="Content-Security-Policy" content="([^"]*)"/)?.[1];
@@ -214,14 +214,16 @@ test("search: the index is built over the docs, and the matrix is left out", () 
     assert.equal(indexed, !["docs/matrix.html", "404.html"].includes(path), path);
   }
   assert.ok(existsSync(resolve(site, "index.html")) && !read("index.html").includes("data-pagefind-body"));
+  const index = html["docs/index.html"];
+  assert.ok(index.includes(`<a href="${QUICK_START}">Install jsonvet</a>`));
 });
 
-test("a decision record's description is not its status line, and none ends in a colon", () => {
-  for (const path of Object.keys(html).filter((p) => p.startsWith("docs/decisions/")))
-    assert.doesNotMatch(descriptionOf(path), /^Status:/, path);
+test("page descriptions omit status lines, review dates, and list introductions", () => {
   assert.match(descriptionOf("docs/decisions/0002-no-unsafe-code.html"), /\s.*\s/);
-  for (const path of Object.keys(html).filter((p) => p !== "404.html"))
+  for (const path of Object.keys(html).filter((p) => p !== "404.html")) {
+    assert.doesNotMatch(descriptionOf(path), /^(?:Status|Last reviewed):/, path);
     assert.doesNotMatch(descriptionOf(path), /:$/, path);
+  }
 });
 
 test("the playground's links into the pages resolve", () => {
@@ -245,6 +247,19 @@ test("the playground's links into the pages resolve", () => {
   assert.deepEqual(broken, []);
 });
 
+test("literal code and matrix fixtures opt out of Cloudflare email obfuscation", () => {
+  for (const path of ["docs/usage.html", "docs/matrix.html"]) {
+    const blocks = [...html[path].matchAll(/<pre(?=[\s>])[^>]*>[\s\S]*?<\/pre>/g)];
+    assert.ok(blocks.length > 0, path);
+    for (const block of blocks) {
+      assert.ok(html[path].startsWith("<!--email_off-->", block.index - "<!--email_off-->".length), path);
+      assert.ok(html[path].startsWith("<!--/email_off-->", block.index + block[0].length), path);
+    }
+  }
+  assert.match(html["docs/usage.html"], /python@\d+(?:\.\d+)+/);
+  assert.match(html["docs/usage.html"], /jsonvet@\d+(?:\.\d+)+/);
+});
+
 test("the CLI links each rule to a page the site publishes", () => {
   const src = readFileSync(resolve(ROOT, "crates/jsonvet-cli/src/rules.rs"), "utf8");
   const [, ref, prefix] = src.match(/"https:\/\/simonvanlierde\.com\/jsonvet\/(docs\/usage\.html)(#)\{id\}"/) ?? [];
@@ -264,6 +279,24 @@ test("the docs nav lists every page, in order", () => {
   assert.ok(html["docs/usage.html"].includes('aria-current="page"'));
 });
 
+test("exact search matches lead to the quick start or the relevant reference section", () => {
+  const usage = html["docs/usage.html"];
+  const [, results] = usage.match(/data-direct-results="([^"]+)"/);
+  const matches = new Map(JSON.parse(results.replaceAll("&quot;", '"')));
+  assert.equal(matches.get("install jsonvet").href, QUICK_START);
+  assert.ok(ids(usage).has("sarif"));
+  assert.equal(matches.get("sarif").href, `${BASE}docs/usage.html#sarif`);
+  assert.ok(ids(usage).has("gitlab-code-quality"));
+  assert.equal(matches.get("gitlab").href, `${BASE}docs/usage.html#gitlab-code-quality`);
+  assert.equal(matches.get("gitlab code quality").href, matches.get("gitlab").href);
+  const rules = ruleIds();
+  assert.ok(rules.includes("duplicate-key"));
+  for (const rule of rules) {
+    assert.ok(ids(usage).has(rule), rule);
+    assert.equal(matches.get(rule).href, `${BASE}docs/usage.html#${rule}`);
+  }
+});
+
 test("the matrix page has a table per dialect, and details for every file and parser", () => {
   const page = html["docs/matrix.html"];
   const data = JSON.parse(readFileSync(resolve(ROOT, "docs/conformance.json"), "utf8"));
@@ -276,7 +309,7 @@ test("the matrix page has a table per dialect, and details for every file and pa
     const rows = (flag) =>
       table.match(new RegExp(`<tr( class="[^"]*\\b${flag}\\b[^"]*")?><th scope="row">`, "g"))?.length ?? 0;
     assert.equal(rows(""), d.files.length, d.dialect);
-    // Each filter's count is the number of rows that carry its class.
+    // Each filter's count is the number of rows that have its class.
     const counts = [...table.matchAll(/value="(\w+)"[^>]*> [^<]+<span class="count">\((\d+)\)/g)];
     assert.equal(counts.length, 5);
     for (const [, value, n] of counts) {
@@ -290,6 +323,17 @@ test("the matrix page has a table per dialect, and details for every file and pa
   }
 });
 
+test("the report includes duplicate-key variants and links to the syntax matrix", () => {
+  const report = html["docs/conformance.html"];
+  const matrix = html["docs/matrix.html"];
+  assert.ok(report.includes("<title>Conformance report | jsonvet docs</title>"));
+  assert.ok(matrix.includes("<title>Conformance matrix | jsonvet docs</title>"));
+  assert.match(descriptionOf("docs/conformance.html"), /including duplicate-key variants/);
+  assert.match(descriptionOf("docs/matrix.html"), /syntax runs/);
+  assert.ok(matrix.includes('href="/jsonvet/docs/conformance.html">conformance report</a>'));
+  assert.ok(report.includes(`href="${SITE}docs/matrix.html">conformance matrix</a>`));
+});
+
 test("a file's text names its invisible characters, and its share link opens the same text", async () => {
   const bom = String.fromCharCode(0xfeff);
   assert.equal(
@@ -298,7 +342,7 @@ test("a file's text names its invisible characters, and its share link opens the
   );
   assert.equal(shown(new Uint8Array([0x7b, 0xff, 0x7d])), null);
   const [, dialect, data] = html["docs/matrix.html"].match(
-    /<section class="detail" id="file\/corpus\/json5\/bom.json">[\s\S]*?href="\.\.\/#([a-z0-9-]+):([\w-]+)"/,
+    /<section class="detail" id="file\/corpus\/json5\/bom.json"[^>]*>[\s\S]*?href="\.\.\/#([a-z0-9-]+):([\w-]+)"/,
   );
   const text = readFileSync(resolve(ROOT, "tests/corpus/json5/bom.json"), "utf8");
   assert.ok(text.startsWith(bom));
@@ -319,6 +363,7 @@ test("each page has a canonical address and the social card's tags", () => {
     ])
       assert.ok(text.includes(tag), `${path} ${tag}`);
     assert.ok(text.includes(`property="og:image" content="${card}"`), `${path}: the playground's card`);
+    assert.ok(!/&amp;(?:amp|quot|lt|gt|#39);/.test(text), `${path}: the card's alt text is escaped once`);
     const canonical = text.match(/rel="canonical" href="([^"]+)"/)[1];
     assert.equal(text.match(/property="og:url" content="([^"]+)"/)[1], canonical, path);
   }
@@ -350,7 +395,7 @@ test("a 404 page sits at the site's root, styled by absolute paths and kept out 
 });
 
 // The header bar and the footer line are written once (playground/header.html, footer.html), and the
-// playground's static page and every docs page carry them as they are.
+// playground's static page and every docs page include them as they are.
 const fragment = (name) => readFileSync(resolve(ROOT, "playground", name), "utf8").trim();
 const header = fragment("header.html");
 const footer = fragment("footer.html");

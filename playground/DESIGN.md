@@ -164,7 +164,8 @@ Timings, positions and counts use tabular figures.
 - Past 30 corrections, when the stacked notes would run past the text, above 5,000 rows, or under
   860px, the margin gives way to a numbered list under the proof, keyed to red numbers in the
   gutter.
-- The verdict line, the asides, the "Use this check" fold and the colophon follow in one column.
+- Below 860px the verdict and timing come before the editor controls. On a wide screen the verdict
+  follows the proof. The asides, "Use this check" fold and colophon follow in one column.
 
 ### Elevation & Depth
 
@@ -179,21 +180,21 @@ The page opens with the one-line h1 and the check-json5 line; the file meta come
 controls it belongs to. Above the editor, at the right of the Fix and Format row, a caption in
 small mono: the text's name, `staging.json` for the sample, a dropped file's name, `hosts.json`
 with a note that it was made in the page, "Shared text" or "Your text" (which the sample becomes
-at the first edit); its line count; and "Copy link to this text", an underlined text button, with
-"(the link contains your text)" beside it. The caption is not a live region, so typing does not
-announce it. Under the keys line, "Samples:" offers the two other texts as text buttons:
-`staging.json` (once the text has changed) and `hosts.json (2.7 MB)`.
+at the first edit); its line count; and "Copy share link", an underlined text button, with
+"(includes your text)" beside it. The caption is not a live region, so typing does not
+announce it. The sample controls sit under the keys line. When a sample replaces a draft,
+"Restore previous text" brings back the text, selected dialect and caret.
 
-The timing is part of the verdict row, at its right: "Checked in 0.08 ms (how measured)", and
-after an action "fixed in 0.2 ms" or "formatted in 1.1 ms". The version is in the footer line,
-with the name.
+The verdict row gives the time for the WebAssembly check and result decoding. Its link leads to
+the CLI benchmarks. Fix and Format show their own times alongside it. The version is in the
+footer line with the name.
 
 #### Proof stages
 
 A radio group of six buttons (`role="radio"`), one tab stop, arrow keys and Home/End to move and
 choose. Each shows its name and, in red mono, its error and warning counts with a square or a
 triangle; a tick when clean; "not checked" for a long text. The
-selected stage has the tint and a 2px ink bar at its foot. Each shows its counts in words ("1 error", "2 warnings", "✓ no problems") and, below them, "first at 2:3", or "stops at 2:3" where a syntax error ended the check. One italic hint under the row, one sentence of about 100 characters, says what the
+selected stage has the tint and a 2px ink bar at its foot. Each shows its counts in words ("1 error", "2 warnings", "✓ no problems") and, below them, "first at 2:3" or "first syntax at 2:3". One italic hint under the row, one sentence of about 100 characters, says what the
 dialect adds, names a common file that is one where there is one (`package.json`, `tsconfig.json`) and says which files the CLI checks in it.
 
 #### Actions
@@ -227,32 +228,32 @@ Focus draws a 2px ink rule down the proof's left edge. A dragged file gets a das
 #### Proofreader's marks
 
 The signature. A caret `‸` under the line where the problem starts. A problem from any rule but
-`syntax` has its token struck through (dele); a syntax error has its token underlined, as the
-place checking stopped. The place a problem names (a duplicate key's first copy, the bracket an
+`syntax` has its token struck through (dele). A syntax error has its token underlined.
+The place a problem names (a duplicate key's first copy, the bracket an
 unclosed value opened at) is ringed. A byte order mark, which has no width, gets a 3px bar. The
 token is a quoted string, a run of word characters, or one character (`tokenEnd` in `proof.mjs`).
 
 #### Margin notes
 
 Each correction is a list item: a button with the CLI's message in italic red (JSONPaths in mono)
-whose accessible name is its position, severity, message and related place, and a mono meta line
+whose accessible name starts with the message and includes its position, severity and related place,
+and a mono meta line
 with the position, "warning" when it is one, the rule id linked to its section in docs/usage.md,
 "first at 6:5" and, for a correction with a fix, an underlined "apply" in ink (not pen: the pen
 marks the correction, not the cure). A fix that is not safe reads "changes data: allow in Fix options" until the
 "drop duplicate keys" option is on. A byte order mark's note adds a line on why only some dialects flag it. A related place gets its own short note ("key first set here 6:5"), hidden from screen
 readers. A thin red leader runs from the end of the row to the note, with an arrowhead at the
 text; a stacked note's leader bends at the margin's edge. Hovering or focusing a correction tints
-its rows and darkens its leader. In the list form, each note carries the number shown in the
+its rows and darkens its leader. In the list form, each note shows the same number as the
 gutter.
 
 #### Verdict
 
-One line, in bold and then plain: whether the text parses, then what the hook and CLI do. "Does not
-parse as JSON5." (a syntax error), "Parses as JSON5, but a rule found 1 error." (red, with the
-rule's own note in the margin), "Parses as JSON5, with 1 warning.", or "✓ Valid JSON5." in ink. A
-second, hidden live region repeats it a second after the last change and is emptied the moment the
-verdict changes, so the page text never holds two verdicts. Italic asides follow: where checking
-stopped after a syntax error, a byte order mark that the dialect does not flag, and why the marks
+The verdict distinguishes syntax errors from text that parses but breaks a rule, and links to
+project settings below. On narrow screens the first problem appears beside the verdict as a
+button that moves the caret to the problem. A hidden live region repeats the verdict a second
+after the last change. Italic asides explain why the check reports only syntax after the first
+syntax error, a byte order mark that the dialect does not flag, and why the marks
 are off for a big text. The paste-and-F8 line sits above the proof, and a line under the heading
 says the page is the successor of check-json5, with a link that opens the hook.
 
@@ -262,17 +263,17 @@ The fold's title is "Use this check in your project".
 
 A `details` fold, open by default from 860px and closed below, with a tab list (pre-commit or prek hook, GitHub Action,
 command line), arrow keys between tabs. Each panel holds a focusable, scrolling `pre` on the tint
-and a copy icon in its corner, as in the options popovers. The snippets use the version from the wasm's `version()` and add
-`--dialect DIALECT:*.json` for any dialect but JSON5. Each panel holds the check, then the same
-with `--fix`, then the format variant (the `jsonvet-format` hook, `jsonvet fmt --check` in a
-workflow step, `jsonvet fmt` on the command line), each under a `#` comment line.
+and a copy icon in its corner, as in the options popovers. The hook and workflow panels provide
+complete files for the check. Formatting is separate. The command-line panel gives the check,
+safe fixes and formatting for the dropped file or sample, with a dialect override when the
+filename or modeline would choose another dialect.
 
 #### Colophon
 
 One short italic sentence on the playground only: the text is checked in the browser and never
 sent. It is not in `footer.html`, which the docs pages share. Then the shared mono line: "jsonvet
 <version> · Simon van Lierde · MIT or Apache-2.0 · source · accessibility", the version added by
-the playground's script. The fact that a link carries the text sits beside "Copy link to this text".
+the playground's script. A note beside "Copy share link" says the link includes your text.
 
 #### Docs pages
 
@@ -290,20 +291,22 @@ button.
 #### Matrix page
 
 `docs/matrix.html`, built by `scripts/docs-site/matrix.mjs` from `docs/conformance.json`, which
-`conformance/report.py` writes next to `docs/conformance.md`. No script: the dialect and the filter
-are radio inputs set as segmented controls (the tint and the 2px ink bar), read by `:has()` in
+`conformance/report.py` writes next to `docs/conformance.md`. The dialect and filter work without script.
+They are radio inputs set as segmented controls (the tint and the 2px ink bar), read by `:has()` in
 `scripts/docs-site/src/styles/matrix.css`; a browser without `:has()` shows every table unfiltered. The filter's legend gives the
 counts and disables an empty choice. Rows are the files, grouped by folder under a faint mono
 heading, with the name in a sticky first column; the columns are the dialect's parser runs, their
 names turned upright. Cells are text marks (✓ ✗ ‼ A R) in ink, with the parser and verdict in words
-for screen readers and in a tooltip; a row where some parser disagrees is set in bold. No red: the
+for screen readers and in a tooltip. Rows with a disagreement, crash or timeout are bold. No red: the
 pen marks corrections, and nothing here is one. A file name or a parser name links to `#file/<path>`
 or `#parser/<name>`, a section shown by `:target`: the file's text (invisible characters named in
 small boxed mono, the first 2,000 characters), its expected verdict and source per dialect, every
-run's verdict, the note on it, and a link that opens it in the playground. The legend above the
-table is a list with one boxed glyph per meaning. From 1100px the details sit beside the table and
-stay in view (sticky) as the page moves; the table scrolls inside one window's height, so its
-header stays in view, and neither passes its scroll on to the page. Below that they follow the table.
+run's verdict, the note on it, and a link that opens it in the playground. The legend below the
+dialect picker opens on request, with one boxed glyph per meaning. The page scrolls vertically and
+the table scrolls horizontally within its own region when it is wider than the viewport. From
+1100px the details stay alongside the table as the page moves. Below that they follow the table.
+With script, a table that fits keeps its header in view, and the Back link restores focus to the
+file or parser that opened the details.
 
 ### Do's and Don'ts
 
